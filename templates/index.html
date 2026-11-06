@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EVACS · 연속 교통 관제 테스트</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    :root { --ink: #172439; --muted: #66758a; --line: #e4eaf2; --bg: #f2f5fa; --teal: #137a75; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui,-apple-system,'Apple SD Gothic Neo',sans-serif; }
+    header { background:#fff; border-bottom:1px solid var(--line); padding: 15px 24px; display:flex; justify-content:space-between; align-items:center; gap:18px; flex-wrap:wrap; }
+    h1 { margin:0; font-size:20px; letter-spacing:-.5px; }
+    .subtitle { margin:2px 0 0; color:var(--muted); font-size:12px; }
+    .metrics { display:flex; gap:10px; flex-wrap:wrap; }
+    .metric { background:#f5f7fa; padding:8px 12px; border-radius:9px; min-width:98px; }
+    .metric label { display:block; color:#64748b; font-size:11px; margin-bottom:2px; }
+    .metric strong { font-size:17px; font-variant-numeric:tabular-nums; }
+    .workspace { display:grid; grid-template-columns:285px minmax(0,1fr); gap:14px; padding:14px; }
+    aside { background:#fff; border:1px solid var(--line); border-radius:12px; padding:20px; align-self:start; }
+    h2 { font-size:15px; margin:0 0 5px; }
+    .help { color:var(--muted); font-size:12px; margin:0 0 17px; }
+    .field { margin-bottom:17px; }
+    .field label { display:block; font-size:13px; font-weight:650; margin-bottom:6px; }
+    .field small { display:block; margin-top:5px; color:var(--muted); font-size:11px; }
+    input, select { width:100%; min-height:40px; border:1px solid #ccd5e1; border-radius:7px; padding:8px 10px; background:white; color:var(--ink); font:inherit; font-size:16px; }
+    button { border:0; border-radius:8px; padding:11px 16px; font:inherit; font-weight:700; color:white; background:var(--teal); cursor:pointer; min-height:42px; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    button.alt { background:#e8edf4; color:var(--ink); }
+    .actions { display:flex; gap:7px; }
+    .actions button { flex:1; }
+    hr { border:0; border-top:1px solid var(--line); margin:20px 0; }
+    .statusline { color:var(--muted); font-size:12px; margin-top:14px; min-height:18px; overflow-wrap:anywhere; }
+    .legend { display:flex; flex-direction:column; gap:7px; font-size:12px; color:#526276; margin-top:18px; }
+    .dot { display:inline-block; vertical-align:middle; width:9px; height:9px; border-radius:50%; margin-right:7px; }
+    .tabs { display:flex; gap:6px; margin-bottom:10px; }
+    .tabs button { background:#e8edf4; color:#42526a; font-weight:650; min-height:38px; padding:8px 18px; border-radius:9px 9px 0 0; }
+    .tabs button[aria-selected="true"] { background:#fff; color:var(--ink); box-shadow:0 -1px 0 var(--line) inset, 1px 0 0 var(--line) inset, -1px 0 0 var(--line) inset; }
+    .mapwrap { position:relative; }
+    .mapwrap[hidden] { display:none; }
+    .mapview { height:calc(100vh - 170px); min-height:480px; background:#dfe6ee; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+    .mapbox { min-width:0; }
+    .maphint { position:absolute; bottom:25px; left:15px; z-index:500; background:rgba(255,255,255,.95); border-radius:7px; padding:9px 12px; max-width:290px; color:#42526a; font-size:12px; box-shadow:0 1px 8px #0002; }
+    @media(max-width:820px) { .workspace { grid-template-columns:1fr; } aside { order:1; } .mapbox { order:0; } .mapview { height:460px; min-height:360px; } }
+    @media(max-width:480px) { header{ padding:13px; } .workspace{ padding:8px; gap:8px; } .metrics { gap:6px; } .metric{ padding:6px 9px; min-width:84px; } .metric strong{ font-size:15px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div><h1>EVACS <span style="font-weight:450;color:#64748b">/ 가상 교통 관제</span></h1>
+      <p class="subtitle">실행 중인 SUMO 차량 위치를 자체 웹 지도에 실시간 표시</p></div>
+    <div class="metrics" aria-live="polite">
+      <div class="metric"><label>상태</label><strong id="status">준비 중</strong></div>
+      <div class="metric"><label>시뮬레이션 시간</label><strong id="simtime">0초</strong></div>
+      <div class="metric"><label>주행 차량</label><strong id="onroad">0대</strong></div>
+      <div class="metric"><label>출발 대기</label><strong id="pending">0대</strong></div>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside>
+      <h2>교통 시뮬레이션 설정</h2>
+      <p class="help">차량이 목적지에 도착하면 새 차량을 투입해 교통 흐름을 유지합니다.</p>
+      <div class="field">
+        <label for="target">목표 차량 수</label>
+        <input id="target" type="number" min="0" max="500" step="1" value="60">
+        <small>주행 중 + 출발 대기 차량을 합산한 목표값 (0~500대)</small>
+      </div>
+      <div class="field">
+        <label for="interval">차량 생성 간격 (시뮬레이션 초)</label>
+        <input id="interval" type="number" min="0.5" max="60" step="0.5" value="1.5">
+        <small>목표 차량 수보다 적을 때만 이 간격으로 보충</small>
+      </div>
+      <div class="field">
+        <label for="speed">시뮬레이션 속도</label>
+        <select id="speed"><option value="0.5">0.5배</option><option value="1" selected>1배</option><option value="2">2배</option><option value="5">5배</option><option value="10">10배</option></select>
+        <small>PC 성능에 따라 실제 진행 속도는 느려질 수 있습니다.</small>
+      </div>
+      <div class="actions">
+        <button id="apply" type="button">설정 적용</button>
+        <button id="toggle" class="alt" disabled type="button">일시정지</button>
+      </div>
+      <p class="statusline" id="message" role="status" aria-live="polite">서버 연결 중...</p>
+      <hr>
+      <h2>운영 통계</h2>
+      <p class="help" style="margin-bottom:8px">누적 투입 <b id="spawned">0대</b><br>누적 도착 <b id="arrived">0대</b><br>등록 경로 <b id="routes">0개</b></p>
+      <div class="legend">
+        <div><span class="dot" style="background:#2563eb"></span>일반 차량</div>
+        <div><span class="dot" style="background:#dc2626"></span>긴급 차량</div>
+        <div><span style="display:inline-block;background:#8c9bb0;width:21px;height:3px;vertical-align:middle;margin-right:6px"></span>SUMO 도로망 (1차로)</div>
+        <div><span style="display:inline-block;background:#1f3345;width:21px;height:7px;vertical-align:middle;margin-right:6px"></span>간선도로 (편도 3~4차로)</div>
+      </div>
+    </aside>
+    <div class="mapbox">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tab-city" aria-selected="true" aria-controls="view-city">도시 전체</button>
+        <button type="button" role="tab" id="tab-focus" aria-selected="false" aria-controls="view-focus">교차로 상세</button>
+      </div>
+
+      <div class="mapwrap" id="view-city" role="tabpanel" aria-labelledby="tab-city">
+        <div id="map" class="mapview" aria-label="SUMO 차량과 도로망을 표시하는 지도"></div>
+        <div class="maphint">차량 위치는 SUMO TraCI에서, 도로는 roads.net.xml에서 가져옵니다.</div>
+      </div>
+
+      <div class="mapwrap" id="view-focus" role="tabpanel" aria-labelledby="tab-focus" hidden>
+        <div id="map2" class="mapview" aria-label="기준 교차로의 차로 단위 상세 지도"></div>
+        <div class="maphint" id="focushint">교차로 정보를 불러오는 중...</div>
+      </div>
+    </div>
+  </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const TILES = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+    const ATTR = '&copy; OpenStreetMap contributors';
+    const $ = id => document.getElementById(id);
+
+    // --- 도시 전체 지도 ------------------------------------------------------
+    const map = L.map('map', {preferCanvas: true}).setView([37.45, 126.65], 12);
+    L.tileLayer(TILES, {maxZoom:19, attribution:ATTR}).addTo(map);
+    const nodes = new Map();
+    let roadsLoaded = false;
+
+    // --- 교차로 상세 지도 (탭을 처음 열 때 초기화) ----------------------------
+    let map2 = null, lanesLoaded = false, focusCenter = null;
+    let laneLayer = null;
+    let laneBounds = null;
+    let focusNote = '';
+    const cars = new Map();   // 상세 지도용 차량(차체 선분)
+
+    let activeTab = 'city';
+    let status = 'starting';
+    let lastSettings = null;
+    let stateBusy = false;
+    const toggle = $('toggle');
+    const apply = $('apply');
+
+    async function getJSON(url, options) {
+      const response = await fetch(url, options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '요청 실패');
+      return data;
+    }
+
+    // 현재 줌에서 1픽셀이 몇 미터인지. 차로 폭·차체 크기를 실제 치수로 그리기 위해 쓴다.
+    function metersPerPixel(m) {
+      return 40075016.686 * Math.cos(m.getCenter().lat * Math.PI / 180) / Math.pow(2, m.getZoom() + 8);
+    }
+
+    async function loadRoads() {
+      if (roadsLoaded) return;
+      try {
+        const response = await getJSON('/api/roads');
+        if (!response.ready || !response.roads.features.length) return;
+        const layer = L.geoJSON(response.roads, {
+          style: feature => {
+            // 차로수(편도)에 비례해 굵기/색을 달리해 간선도로를 구분한다.
+            const lanes = Math.max(1, Math.min(4, feature.properties.lanes || 1));
+            return {
+              color: ['#8c9bb0', '#4a5f7a', '#324960', '#1f3345'][lanes - 1],
+              opacity: .67 + .07 * (lanes - 1),
+              weight: 1.6 + 1.5 * lanes,
+              lineCap: 'round',
+              interactive: false,
+            };
+          },
+          interactive: false,
+        }).addTo(map);
+        if (layer.getBounds().isValid()) map.fitBounds(layer.getBounds().pad(.1));
+        roadsLoaded = true;
+      } catch (err) { $('message').textContent = `도로 로딩 중: ${err.message}`; }
+    }
+
+    // --- 교차로 상세: 차로를 하나씩 따로 그린다 -------------------------------
+    function laneStyle(feature) {
+      const p = feature.properties;
+      const mpp = metersPerPixel(map2);
+      // 실제 차로 폭(기본 3.2m)을 픽셀로 환산. 너무 가늘면 보이지 않으므로 하한을 둔다.
+      const weight = Math.max(1.5, p.width / mpp);
+      if (p.internal) {
+        // 교차로 내부 연결로. 실제 도로가 아니라 차량이 지나는 궤적이므로 점선으로 구분.
+        return {color:'#9fb0c4', weight: Math.max(1, weight * .55), opacity:.5, dashArray:'3,5', lineCap:'butt'};
+      }
+      if (!p.car) {
+        return {color:'#cdd6e2', weight: Math.max(1, weight * .6), opacity:.55, lineCap:'butt'};
+      }
+      // 같은 도로 안에서 차로를 구분할 수 있도록 index별로 색을 돌린다.
+      const palette = ['#2f4a63', '#3f6d8c', '#5a8fa8', '#79aec0'];
+      return {
+        color: palette[Math.min(p.index, palette.length - 1)],
+        weight, opacity:.85, lineCap:'butt',
+      };
+    }
+
+    function restyleLanes() {
+      if (laneLayer) laneLayer.setStyle(laneStyle);
+      for (const mark of cars.values()) mark.setStyle(carStyle(mark.options.evacsClass));
+    }
+
+    function carStyle(klass) {
+      const mpp = metersPerPixel(map2);
+      return {
+        color: klass === 'emergency' ? '#dc2626' : '#1d4ed8',
+        weight: Math.max(3, 1.8 / mpp),     // 차폭 1.8m
+        opacity: .95, lineCap:'butt',
+      };
+    }
+
+    // 차량을 '진행 방향 4.5m 길이의 선분'으로 그린다. 점으로 찍으면 어느 차로에
+    // 있는지 알 수 없다. heading은 SUMO 기준(북쪽 0도, 시계방향).
+    function carSegment(v) {
+      const half = 2.25;
+      const th = v.heading * Math.PI / 180;
+      const dLat = half * Math.cos(th) / 111320;
+      const dLon = half * Math.sin(th) / (111320 * Math.cos(v.lat * Math.PI / 180));
+      return [[v.lat - dLat, v.lon - dLon], [v.lat + dLat, v.lon + dLon]];
+    }
+
+    async function loadLanes() {
+      if (lanesLoaded || !map2) return;
+      try {
+        const response = await getJSON('/api/lanes');
+        if (!response.ready || !response.lanes.features.length) return;
+        focusCenter = response.center;
+        laneLayer = L.geoJSON(response.lanes, {style: laneStyle, interactive:false}).addTo(map2);
+        laneBounds = laneLayer.getBounds();
+        map2.setView([focusCenter.lat, focusCenter.lon], 18);
+        // 차로를 그린 범위 밖으로는 못 나가게 막는다. 밖으로 나가면 도로는 없고
+        // 차량만 떠 있어 "차가 도로 밖에 있다"처럼 보인다.
+        if (laneBounds.isValid()) {
+          map2.setMaxBounds(laneBounds.pad(.25));
+          map2.setMinZoom(map2.getBoundsZoom(laneBounds));
+        }
+        const drivable = response.lanes.features.filter(f => f.properties.car && !f.properties.internal).length;
+        const scope = focusCenter.wholeNet
+          ? 'net 전체 (교차로만 잘라낸 시나리오)'
+          : `반경 ${focusCenter.radius}m`;
+        focusNote =
+          `시나리오 <b>${focusCenter.scenario}</b> · ${scope}<br>` +
+          `기준 교차로 <b>${focusCenter.junction}</b><br>` +
+          `차로 ${drivable}개(교차로 내부 연결로 제외)`;
+        if (!focusCenter.wholeNet) {
+          focusNote += '<br><b style="color:#b45309">전체 도시 시나리오입니다.</b> ' +
+            '차량이 도시 전역에 생성돼 이 교차로에는 거의 오지 않습니다. ' +
+            '<code>EVACS_SCENARIO_DIR=../scenario-inhadae</code> 로 실행하세요.';
+        }
+        $('focushint').innerHTML = focusNote;
+        lanesLoaded = true;
+      } catch (err) { $('focushint').textContent = `차로 로딩 실패: ${err.message}`; }
+    }
+
+    function paintVehicles(vehicles) {
+      if (activeTab === 'city') {
+        const alive = new Set();
+        for (const v of vehicles) {
+          if (!Number.isFinite(v.lat) || !Number.isFinite(v.lon)) continue;
+          alive.add(v.id);
+          const emergency = v.class === 'emergency';
+          let mark = nodes.get(v.id);
+          if (!mark) {
+            mark = L.circleMarker([v.lat, v.lon], {
+              radius: emergency ? 8 : 5, weight:1.3, color:'#fff',
+              fillColor: emergency ? '#dc2626' : '#2563eb', fillOpacity:.92
+            }).addTo(map);
+            mark.bindTooltip(v.id);
+            nodes.set(v.id, mark);
+          } else mark.setLatLng([v.lat, v.lon]);
+        }
+        for (const [id, mark] of nodes) {
+          if (!alive.has(id)) {map.removeLayer(mark); nodes.delete(id);}
+        }
+        return;
+      }
+
+      // 교차로 상세 탭: 화면 안 + 차로를 그린 범위 안의 차량만 차체 선분으로 그린다.
+      if (!map2) return;
+      const bounds = map2.getBounds().pad(.2);
+      const alive = new Set();
+      for (const v of vehicles) {
+        if (!Number.isFinite(v.lat) || !Number.isFinite(v.lon)) continue;
+        if (!bounds.contains([v.lat, v.lon])) continue;
+        // 차로가 그려지지 않은 곳에 차만 찍으면 도로 밖에 있는 것처럼 보인다.
+        if (laneBounds && !laneBounds.pad(.02).contains([v.lat, v.lon])) continue;
+        alive.add(v.id);
+        let mark = cars.get(v.id);
+        if (!mark) {
+          mark = L.polyline(carSegment(v), {...carStyle(v.class), evacsClass: v.class}).addTo(map2);
+          mark.bindTooltip(() => `${v.id}<br>${v.edge} 차로 ${v.laneIndex}<br>${v.speed} km/h`, {sticky:true});
+          cars.set(v.id, mark);
+        } else {
+          mark.setLatLngs(carSegment(v));
+          if (mark.options.evacsClass !== v.class) {
+            mark.options.evacsClass = v.class;
+            mark.setStyle(carStyle(v.class));
+          }
+        }
+      }
+      for (const [id, mark] of cars) {
+        if (!alive.has(id)) {map2.removeLayer(mark); cars.delete(id);}
+      }
+      if (focusNote) {
+        $('focushint').innerHTML = focusNote +
+          `<br>이 구역 차량 <b>${alive.size}대</b> / 전체 ${vehicles.length}대`;
+      }
+    }
+
+    function showTab(name) {
+      activeTab = name;
+      $('tab-city').setAttribute('aria-selected', String(name === 'city'));
+      $('tab-focus').setAttribute('aria-selected', String(name === 'focus'));
+      $('view-city').hidden = name !== 'city';
+      $('view-focus').hidden = name !== 'focus';
+      if (name === 'focus') {
+        if (!map2) {
+          // 숨겨진 div에서 Leaflet을 만들면 크기를 0으로 잡으므로 탭을 연 뒤에 만든다.
+          map2 = L.map('map2', {preferCanvas:true, zoomSnap:.5}).setView([37.45, 126.65], 18);
+          L.tileLayer(TILES, {maxZoom:21, maxNativeZoom:19, attribution:ATTR}).addTo(map2);
+          map2.on('zoomend', restyleLanes);
+        }
+        map2.invalidateSize();
+        loadLanes();
+        // 다른 탭에 있는 동안 쌓인 차량 마커는 좌표가 낡았으므로 다음 refresh에서 다시 그린다.
+      } else {
+        map.invalidateSize();
+      }
+    }
+
+    async function refresh() {
+      if (stateBusy) return;
+      stateBusy = true;
+      try {
+        const data = await getJSON('/api/state');
+        status = data.status;
+        const labels = {starting:'준비 중',running:'실행 중',paused:'일시정지',error:'오류'};
+        $('status').textContent = labels[status] || status;
+        $('simtime').textContent = `${Math.floor(data.time)}초`;
+        $('onroad').textContent = `${data.on_road}대`;
+        $('pending').textContent = `${data.pending}대`;
+        $('spawned').textContent = `${data.spawned_total}대`;
+        $('arrived').textContent = `${data.arrived_total}대`;
+        $('routes').textContent = `${data.routes}개`;
+        paintVehicles(data.vehicles);
+        toggle.disabled = !['paused','running'].includes(status);
+        toggle.textContent = status === 'paused' ? '계속 실행' : '일시정지';
+        if (data.error) {
+          $('message').textContent = data.error;
+        } else if (status === 'running') {
+          $('message').textContent = '시뮬레이션 실행 중 · 차량은 자동으로 보충됩니다.';
+        }
+        if (!lastSettings && data.settings) {
+          lastSettings = data.settings;
+          $('target').value = data.settings.target;
+          $('interval').value = data.settings.interval;
+          $('speed').value = data.settings.speed;
+        }
+      } catch (err) { $('status').textContent = '연결 실패'; $('message').textContent = err.message; }
+      finally { stateBusy = false; }
+    }
+
+    apply.addEventListener('click', async () => {
+      const target = Number($('target').value);
+      const interval = Number($('interval').value);
+      const speed = Number($('speed').value);
+      if (!Number.isInteger(target) || target < 0 || target > 500 ||
+          !Number.isFinite(interval) || interval < .5 || interval > 60) {
+        $('message').textContent = '목표 수(0~500)와 생성 간격(0.5~60초)을 확인하세요.';
+        return;
+      }
+      apply.disabled = true;
+      try {
+        const result = await getJSON('/api/settings', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({target,interval,speed})
+        });
+        lastSettings = result.settings;
+        $('message').textContent = '설정이 적용되었습니다.';
+      } catch (err) { $('message').textContent = `설정 실패: ${err.message}`; }
+      finally { apply.disabled = false; }
+    });
+
+    toggle.addEventListener('click', async () => {
+      toggle.disabled = true;
+      try {
+        await getJSON('/api/control', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({action:status === 'paused' ? 'resume' : 'pause'})
+        });
+        await refresh();
+      } catch (err) { $('message').textContent = err.message; }
+      finally {toggle.disabled = false;}
+    });
+
+    $('tab-city').addEventListener('click', () => showTab('city'));
+    $('tab-focus').addEventListener('click', () => showTab('focus'));
+
+    loadRoads(); refresh();
+    setInterval(loadRoads, 1500);
+    setInterval(() => { if (activeTab === 'focus') loadLanes(); }, 1500);
+    setInterval(refresh, 500);
+  </script>
+</body>
+</html>
