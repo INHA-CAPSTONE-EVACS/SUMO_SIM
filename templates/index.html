@@ -249,7 +249,7 @@
         }
         const drivable = response.lanes.features.filter(f => f.properties.car && !f.properties.internal).length;
         const scope = focusCenter.wholeNet
-          ? 'net 전체 (교차로만 잘라낸 시나리오)'
+          ? `net 전체 (차로 ${focusCenter.netLanes}개)`
           : `반경 ${focusCenter.radius}m`;
         focusNote =
           `시나리오 <b>${focusCenter.scenario}</b> · ${scope}<br>` +
