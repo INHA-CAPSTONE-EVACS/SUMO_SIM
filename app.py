@@ -7,6 +7,7 @@ ONLY as a library of valid routes; vehicles are injected dynamically via TraCI.
 from __future__ import annotations
 
 import glob
+import json
 import os
 import random
 import threading
@@ -30,18 +31,52 @@ NET_FILE = SCENARIO_DIR / "roads.net.xml"
 ROUTE_FILE = SCENARIO_DIR / "cars.rou.xml"
 STEP_SECONDS = 1.0
 MAX_ROAD_FEATURES = 20000
+
+
+def load_scenario_config(path: Path) -> dict:
+    """시나리오 폴더의 `evacs.json`(선택). 그 시나리오에 고정된 기본값을 담는다.
+
+    환경변수 > 이 파일 > 코드 기본값 순서로 적용한다. 시나리오마다 다른 값
+    (긴급차량 자동 생성 여부, 기준 교차로 등)을 실행 명령에 매번 적지 않게 하려는 것이다.
+    """
+    if not path.is_file():
+        return {}
+    try:
+        with path.open(encoding="utf-8") as handle:
+            config = json.load(handle)
+        if not isinstance(config, dict):
+            raise ValueError("객체(JSON object)가 아닙니다.")
+        print(f"[EVACS] 시나리오 설정 적용: {path} {sorted(config)}", flush=True)
+        return config
+    except (OSError, ValueError) as error:
+        print(f"[EVACS] 시나리오 설정 무시({path}): {error}", flush=True)
+        return {}
+
+
+SCENARIO_CONFIG = load_scenario_config(SCENARIO_DIR / "evacs.json")
+
+
+def scenario_setting(env_name: str, key: str, default, cast):
+    raw = os.environ.get(env_name)
+    if raw not in (None, ""):
+        return cast(raw)
+    if key in SCENARIO_CONFIG:
+        return cast(SCENARIO_CONFIG[key])
+    return default
 # 교차로 상세 탭: 기준점 반경 이 거리(m) 안의 차로만 하나씩 따로 그린다.
 # 단, net 전체 차로 수가 FOCUS_FULL_NET_LANES 이하면(= 교차로만 잘라낸 시나리오)
 # 반경을 무시하고 전부 그린다. 그러지 않으면 축소했을 때 차로가 그려지지 않은
 # 구간에 차량만 떠 있어 "도로 밖에 차가 있다"처럼 보인다.
-FOCUS_RADIUS = float(os.environ.get("EVACS_FOCUS_RADIUS", "350"))
-FOCUS_FULL_NET_LANES = int(os.environ.get("EVACS_FOCUS_FULL_NET_LANES", "4000"))
-FOCUS_JUNCTION = os.environ.get("EVACS_FOCUS_JUNCTION", "")  # net junction id (선택)
+FOCUS_RADIUS = scenario_setting("EVACS_FOCUS_RADIUS", "focusRadius", 350.0, float)
+FOCUS_FULL_NET_LANES = scenario_setting(
+    "EVACS_FOCUS_FULL_NET_LANES", "focusFullNetLanes", 4000, int)
+FOCUS_JUNCTION = scenario_setting("EVACS_FOCUS_JUNCTION", "focusJunction", "", str)
 # SUMO Adapter를 2번 TraCI 클라이언트로 붙일 때 2로 올린다(기본 1 = 기존 동작).
 NUM_CLIENTS = int(os.environ.get("EVACS_NUM_CLIENTS", "1"))
 TRACI_PORT = int(os.environ.get("EVACS_TRACI_PORT", "8813"))
-# 긴급차량. 항상 이 대수를 유지하도록 빠지면 다시 투입한다.
-EMERGENCY_TARGET = int(os.environ.get("EVACS_EMERGENCY_TARGET", "3"))
+# 긴급차량. 항상 이 대수를 유지하도록 빠지면 다시 투입한다(0이면 자동 생성 안 함 =
+# 대시보드에서 수동 투입한 차량만 긴급차량으로 돌아다닌다).
+EMERGENCY_TARGET = scenario_setting("EVACS_EMERGENCY_TARGET", "emergencyTarget", 3, int)
 EMERGENCY_TYPE = "emergency"
 EMERGENCY_PREFIX = "EVACS_EMG_"
 
