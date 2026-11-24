@@ -436,6 +436,18 @@ def process_spawn_queue(pending: dict[str, float], now: float, call_seq: int) ->
     for req in requests_:
         result: dict = {}
         try:
+            origin_edge = req.get("originEdge")
+            if not origin_edge:
+                # 차고지 대신 좌표로 출발지를 지정한 요청. 스냅은 TraCI를 타므로 여기서 한다.
+                origin_edge, origin_distance = snap_to_drivable_edge(
+                    req["originLat"], req["originLng"])
+                if origin_edge.startswith(":"):
+                    raise ValueError("출발지 주변에서 주행 가능한 도로를 찾지 못했습니다.")
+                if origin_distance > DEPOT_MAX_SNAP_M:
+                    raise ValueError(
+                        f"출발지에서 가장 가까운 도로가 {origin_distance:.0f}m 떨어져 있습니다. "
+                        "도로망 위를 클릭하세요."
+                    )
             dest_edge, dest_distance = snap_to_drivable_edge(
                 req["destinationLat"], req["destinationLng"])
             if dest_edge.startswith(":"):
@@ -445,7 +457,7 @@ def process_spawn_queue(pending: dict[str, float], now: float, call_seq: int) ->
                     f"목적지에서 가장 가까운 도로가 {dest_distance:.0f}m 떨어져 있습니다. "
                     "도로망 위를 클릭하세요."
                 )
-            route = traci.simulation.findRoute(req["originEdge"], dest_edge, vType=EMERGENCY_TYPE)
+            route = traci.simulation.findRoute(origin_edge, dest_edge, vType=EMERGENCY_TYPE)
             if not route.edges:
                 raise ValueError("출발지에서 목적지로 가는 경로가 없습니다.")
 
@@ -465,14 +477,14 @@ def process_spawn_queue(pending: dict[str, float], now: float, call_seq: int) ->
             added += 1
             result = {
                 "ok": True, "vehicleId": vehicle_id,
-                "originEdge": req["originEdge"], "destinationEdge": dest_edge,
+                "originEdge": origin_edge, "destinationEdge": dest_edge,
                 "edges": len(route.edges),
                 "distanceM": round(getattr(route, "length", 0.0) or 0.0),
                 "travelTimeS": round(getattr(route, "travelTime", 0.0) or 0.0),
             }
             print(
                 f"[EVACS] 긴급차량 수동 투입: {vehicle_id} "
-                f"{req['originEdge']} → {dest_edge} ({result['distanceM']}m)",
+                f"{origin_edge} → {dest_edge} ({result['distanceM']}m)",
                 flush=True,
             )
         except (traci.TraCIException, ValueError) as error:
@@ -817,9 +829,11 @@ def get_depots():
 
 @app.post("/api/emergency")
 def spawn_emergency():
-    """차고지 → 지정 좌표 최단경로로 추적 가능한 긴급차량 1대를 투입한다.
+    """지정한 출발지 → 지정 좌표 최단경로로 추적 가능한 긴급차량 1대를 투입한다.
 
-    body: {depotId, destinationLat, destinationLng, vehicleId?}
+    body: {destinationLat, destinationLng, depotId?, originLat?, originLng?, vehicleId?}
+    출발지는 차고지 프리셋(`depotId`) 또는 좌표(`originLat`/`originLng`) 중 하나다.
+    좌표를 주면 depotId는 무시한다 — 좌표 스냅은 TraCI를 타므로 worker에서 처리한다.
     TraCI는 worker 스레드만 만지므로 요청을 큐에 넣고 결과를 기다린다.
     """
     body = request.get_json(silent=True) or {}
@@ -831,6 +845,17 @@ def spawn_emergency():
     if not (-90 <= destination_lat <= 90 and -180 <= destination_lng <= 180):
         return jsonify(error="목적지 좌표 범위가 올바르지 않습니다."), 400
 
+    has_origin = body.get("originLat") is not None and body.get("originLng") is not None
+    origin_lat = origin_lng = None
+    if has_origin:
+        try:
+            origin_lat = float(body["originLat"])
+            origin_lng = float(body["originLng"])
+        except (TypeError, ValueError):
+            return jsonify(error="originLat, originLng는 숫자여야 합니다."), 400
+        if not (-90 <= origin_lat <= 90 and -180 <= origin_lng <= 180):
+            return jsonify(error="출발지 좌표 범위가 올바르지 않습니다."), 400
+
     vehicle_id = str(body.get("vehicleId") or "").strip()
     if vehicle_id and (len(vehicle_id) > 64 or any(c.isspace() for c in vehicle_id)):
         return jsonify(error="vehicleId는 공백 없이 64자 이내여야 합니다."), 400
@@ -838,7 +863,7 @@ def spawn_emergency():
     with mutex:
         if state["status"] != "running":
             return jsonify(error="시뮬레이션이 실행 중이 아닙니다."), 409
-        if not depots_ready:
+        if not depots_ready and not has_origin:
             return jsonify(error="차고지 정보를 아직 준비하지 못했습니다."), 409
         if not play.is_set():
             return jsonify(error="일시정지 상태에서는 차량을 투입할 수 없습니다."), 409
@@ -848,16 +873,21 @@ def spawn_emergency():
     if vehicle_id and vehicle_id in live_ids:
         return jsonify(error=f"이미 주행 중인 차량 ID입니다: {vehicle_id}"), 409
 
-    depot_id = str(body.get("depotId") or "")
-    depot = available.get(depot_id)
-    if not depot:
-        return jsonify(error=f"사용할 수 없는 차고지입니다: {depot_id or '(없음)'}"), 400
-    origin_edge = depot["edge"]
+    depot = None
+    origin_edge = None
+    if not has_origin:
+        depot_id = str(body.get("depotId") or "")
+        depot = available.get(depot_id)
+        if not depot:
+            return jsonify(error=f"사용할 수 없는 차고지입니다: {depot_id or '(없음)'}"), 400
+        origin_edge = depot["edge"]
 
     req = {
         "id": uuid.uuid4().hex,
         "vehicleId": vehicle_id,
         "originEdge": origin_edge,
+        "originLat": origin_lat,
+        "originLng": origin_lng,
         "destinationLat": destination_lat,
         "destinationLng": destination_lng,
         "done": threading.Event(),
@@ -873,7 +903,9 @@ def spawn_emergency():
     result = req["result"] or {}
     if not result.get("ok"):
         return jsonify(error=result.get("error") or "투입에 실패했습니다."), 400
-    return jsonify({**result, "queued": False, "depot": depot["name"]})
+    origin_label = depot["name"] if depot else f"지정 좌표 {origin_lat:.5f},{origin_lng:.5f}"
+    return jsonify({**result, "queued": False, "origin": origin_label,
+                    "depot": depot["name"] if depot else None})
 
 
 @app.post("/api/settings")
