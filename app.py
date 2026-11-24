@@ -574,9 +574,17 @@ def update_settings():
 
 
 if __name__ == "__main__":
+    # 도커로 띄울 때는 컨테이너 밖에서 붙어야 하므로 0.0.0.0 이 필요하다.
+    # 기본값은 기존과 같은 127.0.0.1.
+    BIND_HOST = os.environ.get("EVACS_BIND_HOST", "127.0.0.1")
     print(f"[EVACS] 시나리오 폴더: {SCENARIO_DIR}", flush=True)
     print(f"[EVACS] 필요한 파일: {NET_FILE.name}, {ROUTE_FILE.name}", flush=True)
-    threading.Thread(target=gps_broadcaster.serve, name="GPS-WebSocket", daemon=True).start()
+    threading.Thread(
+        target=gps_broadcaster.serve,
+        kwargs={"host": BIND_HOST},
+        name="GPS-WebSocket",
+        daemon=True,
+    ).start()
     thread = threading.Thread(target=worker, name="SUMO-TraCI", daemon=True)
     thread.start()
-    app.run(host="127.0.0.1", port=8000, debug=False, use_reloader=False, threaded=True)
+    app.run(host=BIND_HOST, port=8000, debug=False, use_reloader=False, threaded=True)
