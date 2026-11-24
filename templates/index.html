@@ -81,6 +81,24 @@
       </div>
       <p class="statusline" id="message" role="status" aria-live="polite">서버 연결 중...</p>
       <hr>
+      <h2>긴급차량 수동 투입</h2>
+      <p class="help">출발 차고지를 고르고 <b>지도를 클릭해 목적지</b>를 지정하면, 최단경로로 추적 가능한 긴급차량 1대를 투입합니다.</p>
+      <div class="field">
+        <label for="depot">출발 차고지</label>
+        <select id="depot"><option value="">불러오는 중...</option></select>
+        <small id="depothint">scenario/map.osm의 소방서 위치. 시나리오 범위 밖인 곳은 선택할 수 없습니다.</small>
+      </div>
+      <div class="field">
+        <label for="dest">목적지</label>
+        <input id="dest" type="text" value="" placeholder="지도를 클릭하세요" readonly>
+        <small>클릭한 지점에서 가장 가까운 도로에 붙여 경로를 만듭니다.</small>
+      </div>
+      <div class="actions">
+        <button id="spawn" type="button" disabled>긴급차량 투입</button>
+        <button id="destclear" class="alt" type="button">목적지 해제</button>
+      </div>
+      <p class="statusline" id="emgmsg" role="status" aria-live="polite"></p>
+      <hr>
       <h2>운영 통계</h2>
       <p class="help" style="margin-bottom:8px">누적 투입 <b id="spawned">0대</b><br>누적 도착 <b id="arrived">0대</b><br>등록 경로 <b id="routes">0개</b></p>
       <div class="legend">
@@ -314,6 +332,8 @@
           map2 = L.map('map2', {preferCanvas:true, zoomSnap:.5}).setView([37.45, 126.65], 18);
           L.tileLayer(TILES, {maxZoom:21, maxNativeZoom:19, attribution:ATTR}).addTo(map2);
           map2.on('zoomend', restyleLanes);
+          map2.on('click', pickDestination);
+          drawDestination();
         }
         map2.invalidateSize();
         loadLanes();
@@ -340,6 +360,7 @@
         paintVehicles(data.vehicles);
         toggle.disabled = !['paused','running'].includes(status);
         toggle.textContent = status === 'paused' ? '계속 실행' : '일시정지';
+        syncSpawnButton();
         if (data.error) {
           $('message').textContent = data.error;
         } else if (status === 'running') {
@@ -388,11 +409,110 @@
       finally {toggle.disabled = false;}
     });
 
+    // --- 긴급차량 수동 투입 ---------------------------------------------------
+    let depotsLoaded = false;
+    let destination = null;          // {lat, lon} 지도 클릭으로 지정
+    const destMarkers = new Map();   // 지도별 목적지 마커
+    const spawnBtn = $('spawn');
+
+    function syncSpawnButton() {
+      const depotId = $('depot').value;
+      spawnBtn.disabled = !depotId || !destination || !['running'].includes(status);
+    }
+
+    function drawDestination() {
+      for (const [m, mark] of destMarkers) m.removeLayer(mark);
+      destMarkers.clear();
+      if (!destination) return;
+      for (const m of [map, map2]) {
+        if (!m) continue;
+        destMarkers.set(m, L.circleMarker([destination.lat, destination.lon], {
+          radius: 9, weight: 3, color: '#b45309', fillColor: '#fbbf24', fillOpacity: .5,
+        }).addTo(m).bindTooltip('긴급차량 목적지'));
+      }
+    }
+
+    function pickDestination(event) {
+      destination = {lat: event.latlng.lat, lon: event.latlng.lng};
+      $('dest').value = `${destination.lat.toFixed(5)}, ${destination.lon.toFixed(5)}`;
+      $('emgmsg').textContent = '';
+      drawDestination();
+      syncSpawnButton();
+    }
+
+    async function loadDepots() {
+      if (depotsLoaded) return;
+      try {
+        const data = await getJSON('/api/depots');
+        if (!data.ready) return;        // SUMO 네트워크 로딩이 끝나야 해석된다
+        const select = $('depot');
+        select.innerHTML = '';
+        for (const depot of data.depots) {
+          const option = document.createElement('option');
+          option.value = depot.id;
+          option.textContent = depot.available
+            ? depot.name
+            : `${depot.name} — 사용 불가`;
+          option.disabled = !depot.available;
+          option.title = depot.reason || '';
+          select.appendChild(option);
+          if (depot.available) {
+            L.circleMarker([depot.lat, depot.lon], {
+              radius: 7, weight: 2, color: '#0f766e', fillColor: '#14b8a6', fillOpacity: .85,
+            }).addTo(map).bindTooltip(`${depot.name} · 출발 차고지`);
+          }
+        }
+        const usable = data.depots.filter(d => d.available);
+        if (!usable.length) {
+          select.innerHTML = '<option value="">사용 가능한 차고지 없음</option>';
+          $('depothint').textContent =
+            '차고지 프리셋이 모두 이 시나리오 범위 밖입니다. EVACS_DEPOTS로 좌표를 지정하세요.';
+        } else {
+          select.value = usable[0].id;
+          $('depothint').textContent =
+            `사용 가능 ${usable.length}/${data.depots.length}곳 · 가장 가까운 도로에 붙여 출발합니다.`;
+        }
+        depotsLoaded = true;
+        syncSpawnButton();
+      } catch (err) { $('emgmsg').textContent = `차고지 로딩 실패: ${err.message}`; }
+    }
+
+    spawnBtn.addEventListener('click', async () => {
+      if (!destination) return;
+      spawnBtn.disabled = true;
+      $('emgmsg').textContent = '투입 요청 중...';
+      try {
+        const result = await getJSON('/api/emergency', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({
+            depotId: $('depot').value,
+            destinationLat: destination.lat,
+            destinationLng: destination.lon,
+          })
+        });
+        $('emgmsg').textContent = result.queued
+          ? result.message
+          : `${result.vehicleId} 투입 · ${result.depot} → ${(result.distanceM/1000).toFixed(2)}km ` +
+            `(엣지 ${result.edges}개, 예상 ${Math.round(result.travelTimeS)}초)`;
+      } catch (err) { $('emgmsg').textContent = `투입 실패: ${err.message}`; }
+      finally { syncSpawnButton(); }
+    });
+
+    $('destclear').addEventListener('click', () => {
+      destination = null;
+      $('dest').value = '';
+      drawDestination();
+      syncSpawnButton();
+    });
+    $('depot').addEventListener('change', syncSpawnButton);
+    map.on('click', pickDestination);
+
     $('tab-city').addEventListener('click', () => showTab('city'));
     $('tab-focus').addEventListener('click', () => showTab('focus'));
 
-    loadRoads(); refresh();
+    loadRoads(); refresh(); loadDepots();
     setInterval(loadRoads, 1500);
+    setInterval(loadDepots, 1500);
     setInterval(() => { if (activeTab === 'focus') loadLanes(); }, 1500);
     setInterval(refresh, 500);
   </script>

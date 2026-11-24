@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import random
 import threading
 import time
 import traceback
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -79,6 +81,47 @@ TRACI_PORT = int(os.environ.get("EVACS_TRACI_PORT", "8813"))
 EMERGENCY_TARGET = scenario_setting("EVACS_EMERGENCY_TARGET", "emergencyTarget", 3, int)
 EMERGENCY_TYPE = "emergency"
 EMERGENCY_PREFIX = "EVACS_EMG_"
+# 대시보드에서 수동 투입한 긴급차량. EMERGENCY_PREFIX로도 시작하므로 어댑터·UI에서는
+# 같은 긴급차량이지만, EMERGENCY_TARGET 상시 유지 대수에는 포함하지 않는다
+# (수동 투입이 자동 보충을 막아버리면 "넣었는데 전체 대수가 그대로"가 된다).
+EMERGENCY_CALL_PREFIX = EMERGENCY_PREFIX + "CALL_"
+# 차고지(소방서) 좌표를 가장 가까운 도로에 붙일 때 허용하는 최대 거리(m).
+# 이보다 멀면 그 차고지는 "이 시나리오 밖"으로 보고 쓰지 않는다. 안 막으면
+# 교차로만 잘라낸 시나리오에서 엉뚱한 도로에 차가 생긴다.
+DEPOT_MAX_SNAP_M = scenario_setting(
+    "EVACS_DEPOT_MAX_SNAP_M", "depotMaxSnapM", 400.0, float)
+# 출발 차고지 프리셋. 좌표는 scenario/map.osm의 OSM 노드/빌딩 중심에서 뽑았다
+# (amenity=fire_station, 인하대병원). EVACS_DEPOTS에 JSON 배열을 주면 교체된다:
+#   [{"id":"x","name":"이름","lat":37.4,"lon":126.6}]
+DEFAULT_DEPOTS = [
+    {"id": "yonghyeon", "name": "용현소방파출소", "lat": 37.454087, "lon": 126.648956},
+    {"id": "nambu", "name": "인천남부소방서", "lat": 37.448507, "lon": 126.669030},
+    {"id": "sungui", "name": "숭의119안전센터", "lat": 37.465013, "lon": 126.642492},
+    {"id": "inha-hospital", "name": "인하대병원", "lat": 37.459144, "lon": 126.633290},
+]
+
+
+def load_depots() -> list[dict]:
+    raw = os.environ.get("EVACS_DEPOTS", "").strip()
+    source: object
+    if raw:
+        try:
+            source = json.loads(raw)
+        except ValueError as error:
+            print(f"[EVACS] EVACS_DEPOTS 파싱 실패, 기본 차고지를 씁니다: {error}", flush=True)
+            source = DEFAULT_DEPOTS
+    else:
+        # 시나리오 폴더 evacs.json의 depots → 없으면 코드 기본값.
+        source = SCENARIO_CONFIG.get("depots") or DEFAULT_DEPOTS
+    try:
+        return [
+            {"id": str(d["id"]), "name": str(d.get("name") or d["id"]),
+             "lat": float(d["lat"]), "lon": float(d["lon"])}
+            for d in source  # type: ignore[union-attr]
+        ]
+    except (TypeError, ValueError, KeyError) as error:
+        print(f"[EVACS] 차고지 목록이 올바르지 않아 기본값을 씁니다: {error}", flush=True)
+        return [dict(depot) for depot in DEFAULT_DEPOTS]
 
 app = Flask(__name__)
 gps_broadcaster = GpsBroadcaster()
@@ -102,6 +145,12 @@ road_ready = False
 focus_geojson = {"type": "FeatureCollection", "features": []}
 focus_center = None   # {"lat":…, "lon":…, "junction":…, "radius":…}
 focus_ready = False
+# 긴급차량 수동 투입. Flask 핸들러는 TraCI를 직접 못 부르므로(worker 전용)
+# 요청을 큐에 넣고 worker가 다음 스텝에서 처리한 뒤 결과를 Event로 돌려준다.
+depots: list[dict] = []     # resolve 결과: id/name/lat/lon/edge/available/reason
+depots_ready = False
+spawn_queue: list[dict] = []
+SPAWN_WAIT_SECONDS = 4.0
 
 
 def find_proj_data() -> None:
@@ -274,8 +323,169 @@ def get_focus_lanes() -> tuple[dict, dict | None]:
     return {"type": "FeatureCollection", "features": features}, center
 
 
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371008.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(h))
+
+
+def snap_to_edge(lat: float, lon: float) -> tuple[str, float, int, float]:
+    """위경도를 가장 가까운 차량 주행 가능 엣지에 붙인다 (worker 스레드 전용).
+
+    반환: (edgeID, 엣지 위 위치, laneIndex, 원래 좌표와의 거리 m).
+    convertRoad는 네트워크 밖 좌표도 거리 상관없이 '가장 가까운' 엣지로 붙이므로,
+    호출한 쪽에서 거리를 보고 버릴 수 있도록 같이 돌려준다.
+    """
+    edge, pos, lane_index = traci.simulation.convertRoad(lon, lat, isGeo=True, vClass="passenger")
+    snapped_lon, snapped_lat = traci.simulation.convert2D(edge, pos, lane_index, toGeo=True)
+    return edge, pos, lane_index, haversine_m(lat, lon, snapped_lat, snapped_lon)
+
+
+def snap_to_drivable_edge(lat: float, lon: float) -> tuple[str, float]:
+    """출발·도착으로 쓸 수 있는 일반 엣지에 붙인다. 반환: (edgeID, 원점과의 거리 m).
+
+    클릭 지점이 교차로 한가운데면 convertRoad가 내부 엣지(':'로 시작)를 돌려주는데,
+    findRoute는 내부 엣지를 출발·도착으로 받지 못한다. 그래서 주변을 조금씩 벌려가며
+    일반 엣지를 다시 찾는다(실제로 교차로를 클릭하면 바로 이 경로를 탄다).
+    """
+    edge, _pos, _lane, distance = snap_to_edge(lat, lon)
+    if not edge.startswith(":"):
+        return edge, distance
+
+    best: tuple[str, float] | None = None
+    for radius_m in (20, 40, 80):
+        for bearing in range(0, 360, 45):
+            theta = math.radians(bearing)
+            probe_lat = lat + (radius_m * math.cos(theta)) / 111320
+            probe_lon = lon + (radius_m * math.sin(theta)) / (111320 * math.cos(math.radians(lat)))
+            try:
+                probe_edge, probe_pos, probe_lane, _d = snap_to_edge(probe_lat, probe_lon)
+            except traci.TraCIException:
+                continue
+            if probe_edge.startswith(":"):
+                continue
+            # 거리는 '사용자가 클릭한 지점'에서 재야 UI 메시지가 말이 된다.
+            snapped_lon, snapped_lat = traci.simulation.convert2D(
+                probe_edge, probe_pos, probe_lane, toGeo=True)
+            candidate = (probe_edge, haversine_m(lat, lon, snapped_lat, snapped_lon))
+            if best is None or candidate[1] < best[1]:
+                best = candidate
+        if best:
+            return best
+    return edge, distance
+
+
+def resolve_depots(fallback: dict | None) -> list[dict]:
+    """차고지 프리셋을 네트워크의 엣지로 해석한다 (worker 스레드 전용).
+
+    쓸 수 있는 차고지가 하나도 없으면(= 교차로만 잘라낸 시나리오처럼 소방서가 범위
+    밖인 경우) fallback 좌표에 임시 차고지 하나를 만들어 기능이 죽지 않게 한다.
+    """
+    resolved = []
+    for depot in load_depots():
+        entry: dict = dict(depot, edge=None, available=False, reason=None, snapDistanceM=None)
+        try:
+            edge, distance = snap_to_drivable_edge(depot["lat"], depot["lon"])
+        except traci.TraCIException as error:
+            entry["reason"] = f"도로 탐색 실패: {error}"
+            resolved.append(entry)
+            continue
+        entry["snapDistanceM"] = round(distance, 1)
+        if edge.startswith(":"):
+            entry["reason"] = "주변에서 일반 도로를 찾지 못했습니다."
+        elif distance > DEPOT_MAX_SNAP_M:
+            entry["reason"] = f"이 시나리오 범위 밖입니다(가장 가까운 도로까지 {distance / 1000:.1f}km)."
+        else:
+            entry.update(edge=edge, available=True)
+        resolved.append(entry)
+
+    if not any(entry["available"] for entry in resolved) and fallback:
+        try:
+            edge, distance = snap_to_drivable_edge(fallback["lat"], fallback["lon"])
+            if not edge.startswith(":"):
+                resolved.append({
+                    "id": "scenario-center", "name": f"임시 차고지({fallback['junction']})",
+                    "lat": fallback["lat"], "lon": fallback["lon"], "edge": edge,
+                    "available": True, "reason": None, "snapDistanceM": round(distance, 1),
+                })
+                print(
+                    "[EVACS] 소방서 프리셋이 모두 시나리오 범위 밖입니다. "
+                    f"기준 교차로({fallback['junction']})에 임시 차고지를 만듭니다.",
+                    flush=True,
+                )
+        except traci.TraCIException as error:
+            print(f"[EVACS] 임시 차고지 생성 실패: {error}", flush=True)
+    return resolved
+
+
+def process_spawn_queue(pending: dict[str, float], now: float, call_seq: int) -> tuple[int, int]:
+    """대시보드에서 들어온 긴급차량 투입 요청을 처리한다 (worker 스레드 전용).
+
+    경로는 traci.simulation.findRoute(routingMode=0) = 교통량을 보지 않는 자유흐름
+    최단경로다. 혼잡을 반영하는 routingMode=1을 쓰면 같은 출발·도착인데도 투입
+    시점마다 경로가 달라져 양보 실험의 재현성이 떨어진다.
+    """
+    with mutex:
+        requests_ = spawn_queue[:]
+        spawn_queue.clear()
+
+    added = 0
+    for req in requests_:
+        result: dict = {}
+        try:
+            dest_edge, dest_distance = snap_to_drivable_edge(
+                req["destinationLat"], req["destinationLng"])
+            if dest_edge.startswith(":"):
+                raise ValueError("목적지 주변에서 주행 가능한 도로를 찾지 못했습니다.")
+            if dest_distance > DEPOT_MAX_SNAP_M:
+                raise ValueError(
+                    f"목적지에서 가장 가까운 도로가 {dest_distance:.0f}m 떨어져 있습니다. "
+                    "도로망 위를 클릭하세요."
+                )
+            route = traci.simulation.findRoute(req["originEdge"], dest_edge, vType=EMERGENCY_TYPE)
+            if not route.edges:
+                raise ValueError("출발지에서 목적지로 가는 경로가 없습니다.")
+
+            vehicle_id = req["vehicleId"] or f"{EMERGENCY_CALL_PREFIX}{call_seq:03d}"
+            call_seq += 1
+            route_id = f"evacs_emg_call_{vehicle_id}"
+            traci.route.add(route_id, list(route.edges))
+            traci.vehicle.add(
+                vehID=vehicle_id,
+                routeID=route_id,
+                typeID=EMERGENCY_TYPE,
+                depart="now",
+                departLane="best",
+                departSpeed="max",
+            )
+            pending[vehicle_id] = now
+            added += 1
+            result = {
+                "ok": True, "vehicleId": vehicle_id,
+                "originEdge": req["originEdge"], "destinationEdge": dest_edge,
+                "edges": len(route.edges),
+                "distanceM": round(getattr(route, "length", 0.0) or 0.0),
+                "travelTimeS": round(getattr(route, "travelTime", 0.0) or 0.0),
+            }
+            print(
+                f"[EVACS] 긴급차량 수동 투입: {vehicle_id} "
+                f"{req['originEdge']} → {dest_edge} ({result['distanceM']}m)",
+                flush=True,
+            )
+        except (traci.TraCIException, ValueError) as error:
+            result = {"ok": False, "error": str(error)}
+            print(f"[EVACS] 긴급차량 수동 투입 실패: {error}", flush=True)
+
+        req["result"] = result
+        req["done"].set()
+    return call_seq, added
+
+
 def worker() -> None:
-    global road_geojson, road_ready, focus_geojson, focus_center, focus_ready
+    global road_geojson, road_ready, focus_geojson, focus_center, focus_ready, depots, depots_ready
     connected = False
     try:
         if not NET_FILE.is_file():
@@ -342,13 +552,22 @@ def worker() -> None:
 
         roads = get_roads()
         lanes, center = get_focus_lanes()
+        resolved_depots = resolve_depots(center)
         with mutex:
             road_geojson = roads
             road_ready = True
             focus_geojson = lanes
             focus_center = center
             focus_ready = center is not None
+            depots = resolved_depots
+            depots_ready = True
             state.update(status="running", routes=len(registered))
+        usable = [d["name"] for d in resolved_depots if d["available"]]
+        print(
+            f"[EVACS] 긴급차량 출발 차고지 {len(usable)}/{len(resolved_depots)}개 사용 가능: "
+            f"{', '.join(usable) if usable else '없음'}",
+            flush=True,
+        )
         print(f"[EVACS] 도로 {len(roads['features'])}개, 차량 경로 {len(registered)}개 등록", flush=True)
         if center:
             scope = "net 전체" if center["wholeNet"] else f"반경 {FOCUS_RADIUS:.0f}m"
@@ -369,6 +588,7 @@ def worker() -> None:
         pending: dict[str, float] = {}
         vehicle_seq = 0
         emergency_seq = 0
+        call_seq = 0
         spawned = 0
         arrived = 0
         next_spawn = 0.0
@@ -419,9 +639,14 @@ def worker() -> None:
 
             # 긴급차량은 목표 대수를 항상 유지한다. 일반 차량 목표(target)와
             # 투입 간격(interval)에 영향을 받지 않고 빠지는 즉시 다시 넣는다.
-            live_emergency = [vid for vid in live_ids if vid.startswith(EMERGENCY_PREFIX)]
+            # 대시보드에서 수동 투입한 차량(EMERGENCY_CALL_PREFIX)은 이 집계에서 뺀다 —
+            # 수동 1대가 자동 1대를 밀어내면 "투입했는데 대수가 안 늘어난다"가 된다.
+            def auto_emergency(vid: str) -> bool:
+                return vid.startswith(EMERGENCY_PREFIX) and not vid.startswith(EMERGENCY_CALL_PREFIX)
+
+            live_emergency = [vid for vid in live_ids if auto_emergency(vid)]
             if len(live_emergency) + sum(
-                1 for vid in pending if vid.startswith(EMERGENCY_PREFIX)
+                1 for vid in pending if auto_emergency(vid)
             ) < EMERGENCY_TARGET:
                 route_id = rng.choice(registered)
                 vehicle_id = f"{EMERGENCY_PREFIX}{emergency_seq:03d}"
@@ -440,6 +665,12 @@ def worker() -> None:
                     print(f"[EVACS] 긴급차량 투입: {vehicle_id}", flush=True)
                 except traci.TraCIException as error:
                     print(f"[SUMO] 긴급차량 투입 보류: {error}", flush=True)
+
+            # 대시보드에서 들어온 수동 투입 요청. 자동 보충과 달리 목표 대수와 무관하게
+            # 요청한 만큼 넣는다.
+            if spawn_queue:
+                call_seq, manual_added = process_spawn_queue(pending, now, call_seq)
+                spawned += manual_added
 
             vehicles = []
             for vehicle_id in live_ids:
@@ -575,6 +806,74 @@ def control():
         else:
             play.set()
     return jsonify(ok=True)
+
+
+@app.get("/api/depots")
+def get_depots():
+    """긴급차량 출발 차고지(소방서) 목록. available=false면 reason에 이유가 있다."""
+    with mutex:
+        return jsonify({"ready": depots_ready, "depots": [dict(d) for d in depots]})
+
+
+@app.post("/api/emergency")
+def spawn_emergency():
+    """차고지 → 지정 좌표 최단경로로 추적 가능한 긴급차량 1대를 투입한다.
+
+    body: {depotId, destinationLat, destinationLng, vehicleId?}
+    TraCI는 worker 스레드만 만지므로 요청을 큐에 넣고 결과를 기다린다.
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        destination_lat = float(body["destinationLat"])
+        destination_lng = float(body["destinationLng"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify(error="destinationLat, destinationLng(숫자)가 필요합니다."), 400
+    if not (-90 <= destination_lat <= 90 and -180 <= destination_lng <= 180):
+        return jsonify(error="목적지 좌표 범위가 올바르지 않습니다."), 400
+
+    vehicle_id = str(body.get("vehicleId") or "").strip()
+    if vehicle_id and (len(vehicle_id) > 64 or any(c.isspace() for c in vehicle_id)):
+        return jsonify(error="vehicleId는 공백 없이 64자 이내여야 합니다."), 400
+
+    with mutex:
+        if state["status"] != "running":
+            return jsonify(error="시뮬레이션이 실행 중이 아닙니다."), 409
+        if not depots_ready:
+            return jsonify(error="차고지 정보를 아직 준비하지 못했습니다."), 409
+        if not play.is_set():
+            return jsonify(error="일시정지 상태에서는 차량을 투입할 수 없습니다."), 409
+        live_ids = {vehicle["id"] for vehicle in state["vehicles"]}
+        available = {d["id"]: d for d in depots if d["available"]}
+
+    if vehicle_id and vehicle_id in live_ids:
+        return jsonify(error=f"이미 주행 중인 차량 ID입니다: {vehicle_id}"), 409
+
+    depot_id = str(body.get("depotId") or "")
+    depot = available.get(depot_id)
+    if not depot:
+        return jsonify(error=f"사용할 수 없는 차고지입니다: {depot_id or '(없음)'}"), 400
+    origin_edge = depot["edge"]
+
+    req = {
+        "id": uuid.uuid4().hex,
+        "vehicleId": vehicle_id,
+        "originEdge": origin_edge,
+        "destinationLat": destination_lat,
+        "destinationLng": destination_lng,
+        "done": threading.Event(),
+        "result": None,
+    }
+    with mutex:
+        spawn_queue.append(req)
+
+    # worker는 스텝당 한 번 큐를 비운다. 1배속이면 1초 안에 결과가 온다.
+    if not req["done"].wait(SPAWN_WAIT_SECONDS):
+        return jsonify(ok=True, queued=True,
+                       message="요청을 접수했습니다. 결과는 지도에서 확인하세요."), 202
+    result = req["result"] or {}
+    if not result.get("ok"):
+        return jsonify(error=result.get("error") or "투입에 실패했습니다."), 400
+    return jsonify({**result, "queued": False, "depot": depot["name"]})
 
 
 @app.post("/api/settings")
