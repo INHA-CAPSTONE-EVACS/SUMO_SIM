@@ -12,6 +12,7 @@ import math
 import os
 import random
 import threading
+import tempfile
 import time
 import traceback
 import uuid
@@ -87,10 +88,14 @@ EMERGENCY_PREFIX = "EVACS_EMG_"
 # (수동 투입이 자동 보충을 막아버리면 "넣었는데 전체 대수가 그대로"가 된다).
 EMERGENCY_CALL_PREFIX = EMERGENCY_PREFIX + "CALL_"
 # 긴급차량 주행 특성. "빨리 간다"가 아니라 "일반 차량과 다르게 간다"가 목적이다.
-# 일부러 주지 않는 것: 차선변경 능력 강화(lcSpeedGain/lcAssertive)와 중앙선 침범
-# (lcOpposite). 그걸 주면 양보 알림 없이도 혼자 다 뚫고 가서 EVACS 양보 로직이
-# 효과가 있었는지 측정할 수 없게 된다. 공간을 만드는 일은 양보 알림의 몫이고,
-# 긴급차량은 "생긴 공간을 즉시 쓰는" 역할만 한다.
+#
+# 모든 특성은 아래 설정 키로 끌 수 있고, 전부 끈 상태(= 대조군, 준법 주행)는
+#   emergencySpeedMode: 31, emergencyTlsPreempt: false, emergencyLateralResolution: 0,
+#   emergencyUseEmptyLane: false, emergencyJmIgnoreFoeProb: 0
+# 이다. A/B 측정은 tools/verify_emergency.py 가 이 키들만 바꿔 돌린다.
+#
+# 중앙선 침범(lcOpposite)은 여전히 주지 않는다 — 반대 차도 주행은 EVACS 양보 로직과
+# 무관하게 혼자 전부 뚫고 가버려서 양보 효과 측정이 불가능해진다.
 EMERGENCY_SPEED_FACTOR = scenario_setting(
     "EVACS_EMG_SPEED_FACTOR", "emergencySpeedFactor", 1.3, float)
 EMERGENCY_ACCEL = scenario_setting("EVACS_EMG_ACCEL", "emergencyAccel", 4.0, float)
@@ -124,6 +129,110 @@ EMERGENCY_EMPTY_LANE_HOLD_S = scenario_setting(
 # 차선변경 유지 시간(초). 지나면 SUMO가 다시 경로에 맞는 차로로 돌아간다.
 EMERGENCY_EMPTY_LANE_DURATION_S = scenario_setting(
     "EVACS_EMG_EMPTY_LANE_DURATION_S", "emergencyEmptyLaneDurationS", 10.0, float)
+
+# ---------------------------------------------------------------------------
+# 긴급차량 vType XML 파라미터
+#
+# vType을 TraCI(`vehicletype.copy`)로 만들면 차량모델 기본값만 바꿀 수 있고
+# 차선변경(lc*)·교차로(jm*) 파라미터는 **조용히 무시된다**(LC2013은 런타임 변경을
+# 거부하고, setParameter는 저장만 되고 반영되지 않는다). 그래서 아래 값들로
+# `--additional-files`에 넣을 vType XML을 런타임에 만들어 SUMO에 넘긴다.
+# ---------------------------------------------------------------------------
+# 운전자 불완전성. 0 = 완벽한 운전자(속도 흔들림 없음).
+EMERGENCY_SIGMA = scenario_setting("EVACS_EMG_SIGMA", "emergencySigma", 0.0, float)
+# 정지 시 앞차와의 최소 간격(m). 기본 2.5보다 좁게 붙어 큐를 짧게 쓴다.
+EMERGENCY_MIN_GAP = scenario_setting("EVACS_EMG_MIN_GAP", "emergencyMinGap", 1.5, float)
+# 평시 감속(m/s^2)과 비상 감속. emergencyDecel이 커야 신호 무시 진입 후에도
+# 추돌 대신 급제동으로 피한다(--collision.action warn과 함께 동작).
+EMERGENCY_DECEL = scenario_setting("EVACS_EMG_DECEL", "emergencyDecel", 6.0, float)
+EMERGENCY_EMERGENCY_DECEL = scenario_setting(
+    "EVACS_EMG_EMERGENCY_DECEL", "emergencyEmergencyDecel", 9.0, float)
+# 1 = 항상 서두른다. 양보 상대가 없을 때 틈을 더 적극적으로 파고든다.
+EMERGENCY_IMPATIENCE = scenario_setting(
+    "EVACS_EMG_IMPATIENCE", "emergencyImpatience", 1.0, float)
+
+# 교차로 모델(junction model). 비보호 좌회전·합류에서 상대 차량을 무시하고 진입한다.
+# jmIgnoreFoeSpeed 이하로 움직이는 상대만 무시하므로(기본 15m/s=54km/h) 고속으로
+# 달려오는 차 앞으로 튀어나가지는 않는다.
+EMERGENCY_JM_IGNORE_FOE_PROB = scenario_setting(
+    "EVACS_EMG_JM_IGNORE_FOE_PROB", "emergencyJmIgnoreFoeProb", 1.0, float)
+EMERGENCY_JM_IGNORE_FOE_SPEED = scenario_setting(
+    "EVACS_EMG_JM_IGNORE_FOE_SPEED", "emergencyJmIgnoreFoeSpeed", 15.0, float)
+# 교차로 내부에 멈춰 있는 상대도 무시(= box를 막고 있는 차 옆으로 빠져나간다).
+EMERGENCY_JM_IGNORE_JUNCTION_FOE_PROB = scenario_setting(
+    "EVACS_EMG_JM_IGNORE_JUNCTION_FOE_PROB", "emergencyJmIgnoreJunctionFoeProb", 1.0, float)
+# 비우선 도로에서 진입할 때 요구하는 최소 차간 시간(초). 기본 1.0보다 짧게.
+EMERGENCY_JM_TIMEGAP_MINOR = scenario_setting(
+    "EVACS_EMG_JM_TIMEGAP_MINOR", "emergencyJmTimegapMinor", 0.5, float)
+
+# 차선변경 모델. lcStrategicParam을 낮춰 "회전 차로 고집"을 줄이고,
+# lcAssertive로 더 작은 틈도 받아들인다. 남의 차로를 빼앗는 능력이 아니라
+# "생긴 틈을 더 빨리 쓰는" 쪽이므로 양보 알림의 역할은 그대로 남는다.
+EMERGENCY_LC_STRATEGIC = scenario_setting(
+    "EVACS_EMG_LC_STRATEGIC", "emergencyLcStrategicParam", 0.5, float)
+EMERGENCY_LC_ASSERTIVE = scenario_setting(
+    "EVACS_EMG_LC_ASSERTIVE", "emergencyLcAssertive", 2.5, float)
+EMERGENCY_LC_SPEED_GAIN = scenario_setting(
+    "EVACS_EMG_LC_SPEED_GAIN", "emergencyLcSpeedGain", 2.0, float)
+EMERGENCY_LC_IMPATIENCE = scenario_setting(
+    "EVACS_EMG_LC_IMPATIENCE", "emergencyLcImpatience", 1.0, float)
+# 긴급차량이 남을 위해 양보하는 정도. 0 = 양보하지 않는다(일반 차량 vType은 건드리지 않는다).
+EMERGENCY_LC_COOPERATIVE = scenario_setting(
+    "EVACS_EMG_LC_COOPERATIVE", "emergencyLcCooperative", 0.0, float)
+# 차로 변경 소요 시간(초). 짧을수록 즉시 꺾는다.
+EMERGENCY_LC_SIGMA = scenario_setting(
+    "EVACS_EMG_LC_SIGMA", "emergencyLcSigma", 0.0, float)
+
+# ---------------------------------------------------------------------------
+# 신호 우선권 선점 (TLS preemption)
+#
+# speedMode 7은 "신호를 무시"하지만 "우선권을 받는" 것은 아니다. 긴급차량이
+# 접근하는 진입로를 실제로 녹색으로 바꿔주면 교차 방향이 먼저 비워지므로
+# 교차로 안에 갇히는(blocking the box) 상황이 줄어든다.
+# ---------------------------------------------------------------------------
+EMERGENCY_TLS_PREEMPT = scenario_setting(
+    "EVACS_EMG_TLS_PREEMPT", "emergencyTlsPreempt", True, as_bool)
+# 이 거리(m) 안으로 들어오면 선점한다.
+EMERGENCY_TLS_PREEMPT_DIST_M = scenario_setting(
+    "EVACS_EMG_TLS_PREEMPT_DIST_M", "emergencyTlsPreemptDistanceM", 150.0, float)
+# 다른 방향이 녹색이었다면 곧바로 바꾸지 않고 황색을 이 시간(초)만큼 거친다.
+# 0으로 두면 즉시 전환한다(현실성 없음 + 교차로 내 충돌 위험).
+EMERGENCY_TLS_YELLOW_S = scenario_setting(
+    "EVACS_EMG_TLS_YELLOW_S", "emergencyTlsYellowS", 3.0, float)
+# 녹색을 유지하는 동안 매 스텝 이 값으로 현재 phase 잔여시간을 다시 세팅한다.
+EMERGENCY_TLS_HOLD_S = scenario_setting(
+    "EVACS_EMG_TLS_HOLD_S", "emergencyTlsHoldS", 15.0, float)
+# 긴급차량이 통과(= 더 이상 접근 목록에 없음)한 뒤 원래 프로그램으로 돌아갈 때까지의 유예(초).
+EMERGENCY_TLS_RELEASE_S = scenario_setting(
+    "EVACS_EMG_TLS_RELEASE_S", "emergencyTlsReleaseS", 3.0, float)
+
+# ---------------------------------------------------------------------------
+# 서브레인(측방) 모델
+#
+# 0보다 크면 SUMO를 `--lateral-resolution`으로 띄운다. 이것만이 "차로 사이로
+# 파고든다", "반쯤 비킨 틈으로 바로 들어간다"를 가능하게 한다.
+# 주의: 이 옵션은 시뮬레이션 전역이다 — 모든 차량의 차선변경 모델이 SL2015가 되고
+# 스텝 비용이 늘어난다. 기존 측정치(LC2013 기준)와는 직접 비교할 수 없다.
+# ---------------------------------------------------------------------------
+EMERGENCY_LATERAL_RESOLUTION = scenario_setting(
+    "EVACS_EMG_LATERAL_RESOLUTION", "emergencyLateralResolution", 0.8, float)
+# 서브레인 모드에서 긴급차량의 차로 내 선호 위치. arbitrary = 선호 없음(어디든 쓴다).
+EMERGENCY_LAT_ALIGNMENT = scenario_setting(
+    "EVACS_EMG_LAT_ALIGNMENT", "emergencyLatAlignment", "arbitrary", str)
+# 옆 차량과의 최소 측방 간격(m). 좁을수록 틈을 파고든다.
+EMERGENCY_MIN_GAP_LAT = scenario_setting(
+    "EVACS_EMG_MIN_GAP_LAT", "emergencyMinGapLat", 0.3, float)
+# 측방 이동 속도 상한(m/s)과 서브레인 변경 성향(lcSublane이 크면 측방으로 더 적극적).
+EMERGENCY_MAX_SPEED_LAT = scenario_setting(
+    "EVACS_EMG_MAX_SPEED_LAT", "emergencyMaxSpeedLat", 1.5, float)
+EMERGENCY_LC_SUBLANE = scenario_setting(
+    "EVACS_EMG_LC_SUBLANE", "emergencyLcSublane", 3.0, float)
+# 빈 차로가 없어 차로 변경이 막혔을 때, 멈춘 긴급차량을 이만큼(m) 측방으로 밀어
+# 차로 사이 틈으로 빠져나가게 한다(서브레인 모드에서만 동작).
+EMERGENCY_SQUEEZE_LAT_M = scenario_setting(
+    "EVACS_EMG_SQUEEZE_LAT_M", "emergencySqueezeLateralM", 1.0, float)
+# 서브레인 모드 사용 여부. XML 속성 구성과 측방 이동 가능 여부를 한 곳에서 판정한다.
+LATERAL_ENABLED = EMERGENCY_LATERAL_RESOLUTION > 0
 # 차고지(소방서) 좌표를 가장 가까운 도로에 붙일 때 허용하는 최대 거리(m).
 # 이보다 멀면 그 차고지는 "이 시나리오 밖"으로 보고 쓰지 않는다. 안 막으면
 # 교차로만 잘라낸 시나리오에서 엉뚱한 도로에 차가 생긴다.
@@ -182,6 +291,7 @@ state = {
     "status": "starting", "time": 0.0, "vehicles": [],
     "on_road": 0, "pending": 0, "spawned_total": 0,
     "arrived_total": 0, "routes": 0, "error": None,
+    "preempted_tls": [],
 }
 road_geojson = {"type": "FeatureCollection", "features": []}
 road_ready = False
@@ -709,9 +819,251 @@ def nudge_emergency_to_empty_lane(vehicle_id: str, stopped_since: dict[str, floa
                 flush=True,
             )
             return True
+        # 빈 차로가 없다 → 서브레인 모드에서는 차로 사이 틈으로 측방 이동을 시도한다.
+        if squeeze_emergency_between_lanes(vehicle_id):
+            stopped_since.pop(vehicle_id, None)
+            return True
     except traci.TraCIException:
         stopped_since.pop(vehicle_id, None)
     return False
+
+
+def squeeze_emergency_between_lanes(vehicle_id: str) -> bool:
+    """멈춘 긴급차량을 앞차 옆 틈으로 비껴 보낸다(서브레인 모드 전용).
+
+    `--lateral-resolution` 없이는 차량이 차로 중앙에만 있을 수 있어 아무 의미가 없다
+    (그래서 비활성 시 조용히 False).
+
+    **한 차로 안에서 앞차를 비껴갈 수는 없다.** 필요한 측방 간격이
+    (내 폭 + 앞차 폭)/2 + minGapLat ≈ 2.1m 인데 차로 폭은 3.2m라, 차로 안쪽으로만
+    1m 밀면 `side collision ... stage=laneChange` 가 실제로 난다(2026-11 실측 4건).
+    그래서 **옆 차로 쪽으로 걸터 타고(straddle)**, 그만한 공간이 없으면 포기한다 —
+    공간을 만드는 일은 여전히 양보 알림의 몫이다.
+    """
+    if not LATERAL_ENABLED or EMERGENCY_SQUEEZE_LAT_M <= 0:
+        return False
+    try:
+        edge = traci.vehicle.getRoadID(vehicle_id)
+        if edge.startswith(":"):
+            return False
+        # 앞을 막은 차가 없으면 측방으로 밀 이유가 없다(정지 원인이 신호 등 다른 것).
+        leader = traci.vehicle.getLeader(vehicle_id, 30.0)
+        if not leader:
+            return False
+        own_width = traci.vehicle.getWidth(vehicle_id)
+        need = own_width / 2 + traci.vehicle.getWidth(leader[0]) / 2 + EMERGENCY_MIN_GAP_LAT
+        index = traci.vehicle.getLaneIndex(vehicle_id)
+        lane_count = traci.edge.getLaneNumber(edge)
+        position = traci.vehicle.getLanePosition(vehicle_id)
+        own_lane_width = traci.lane.getWidth(f"{edge}_{index}")
+        for direction in (1, -1):   # 왼쪽(추월 차로 쪽) 먼저
+            target = index + direction
+            if not 0 <= target < lane_count:
+                continue
+            lane_id = f"{edge}_{target}"
+            # 걸터 탈 차로의 종방향 창(뒤 10m ~ 앞 30m)이 비어 있어야 한다.
+            if any(
+                -10.0 <= traci.vehicle.getLanePosition(other) - position <= 30.0
+                for other in traci.lane.getLastStepVehicleIDs(lane_id)
+            ):
+                continue
+            room = (own_lane_width + traci.lane.getWidth(lane_id)) / 2 - own_width / 2
+            offset = min(max(need, EMERGENCY_SQUEEZE_LAT_M), room)
+            if offset < need:
+                continue   # 비껴갈 폭이 모자라다 → 충돌 대신 대기한다
+            if abs(traci.vehicle.getLateralLanePosition(vehicle_id)) >= offset * 0.9:
+                continue   # 이미 그만큼 붙어 있다
+            traci.vehicle.changeSublane(vehicle_id, offset * direction)
+            print(
+                f"[EVACS] 긴급차량 차로 걸터 통과: {vehicle_id} {edge} "
+                f"{index}차로 → 측방 {offset * direction:+.1f}m (앞차 {leader[0]})",
+                flush=True,
+            )
+            return True
+        return False
+    except traci.TraCIException:
+        return False
+
+
+def emergency_vtype_xml() -> str:
+    """긴급차량 vType을 XML로 선언한다.
+
+    TraCI(`vehicletype.copy` + setter)로는 차선변경(lc*)·교차로(jm*) 파라미터를
+    바꿀 수 없다 — LC2013은 런타임 변경을 거부하고, `vehicletype.setParameter`는
+    값만 저장되고 조용히 무시된다. 그래서 설정값으로 XML을 만들어
+    `--additional-files`로 넘긴다.
+    """
+    tau = max(EMERGENCY_TAU, STEP_SECONDS)
+    attrs: dict[str, str] = {
+        "id": EMERGENCY_TYPE,
+        "vClass": "emergency",
+        "guiShape": "emergency",
+        "color": "220,38,38",
+        "speedFactor": f"{EMERGENCY_SPEED_FACTOR}",
+        "accel": f"{EMERGENCY_ACCEL}",
+        "decel": f"{EMERGENCY_DECEL}",
+        # emergencyDecel < decel 이면 SUMO가 거부한다.
+        "emergencyDecel": f"{max(EMERGENCY_EMERGENCY_DECEL, EMERGENCY_DECEL)}",
+        "tau": f"{tau}",
+        "sigma": f"{EMERGENCY_SIGMA}",
+        "minGap": f"{EMERGENCY_MIN_GAP}",
+        "impatience": f"{EMERGENCY_IMPATIENCE}",
+        # 교차로 모델
+        "jmIgnoreFoeProb": f"{EMERGENCY_JM_IGNORE_FOE_PROB}",
+        "jmIgnoreFoeSpeed": f"{EMERGENCY_JM_IGNORE_FOE_SPEED}",
+        "jmIgnoreJunctionFoeProb": f"{EMERGENCY_JM_IGNORE_JUNCTION_FOE_PROB}",
+        "jmTimegapMinor": f"{EMERGENCY_JM_TIMEGAP_MINOR}",
+        # 차선변경 모델
+        "lcStrategicParam": f"{EMERGENCY_LC_STRATEGIC}",
+        "lcCooperative": f"{EMERGENCY_LC_COOPERATIVE}",
+        "lcSpeedGain": f"{EMERGENCY_LC_SPEED_GAIN}",
+        "lcAssertive": f"{EMERGENCY_LC_ASSERTIVE}",
+        "lcImpatience": f"{EMERGENCY_LC_IMPATIENCE}",
+    }
+    if LATERAL_ENABLED:
+        # 서브레인(SL2015) 전용 속성. LC2013에 주면 SUMO가 경고/에러를 낸다.
+        attrs.update({
+            "laneChangeModel": "SL2015",
+            "latAlignment": EMERGENCY_LAT_ALIGNMENT,
+            "minGapLat": f"{EMERGENCY_MIN_GAP_LAT}",
+            "maxSpeedLat": f"{EMERGENCY_MAX_SPEED_LAT}",
+            "lcSublane": f"{EMERGENCY_LC_SUBLANE}",
+            "lcSigma": f"{EMERGENCY_LC_SIGMA}",
+        })
+    rendered = " ".join(f'{key}="{value}"' for key, value in attrs.items())
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<!-- app.py가 런타임에 생성한다. 직접 고치지 말고 evacs.json / 환경변수를 쓸 것. -->\n"
+        '<additional>\n'
+        f"    <vType {rendered}/>\n"
+        "</additional>\n"
+    )
+
+
+def write_emergency_vtype_file() -> Path:
+    path = Path(tempfile.gettempdir()) / f"evacs-emergency-{os.getpid()}.add.xml"
+    path.write_text(emergency_vtype_xml(), encoding="utf-8")
+    return path
+
+
+def _tls_phase_candidates(tls_id: str, link: int) -> tuple[int | None, int | None]:
+    """(긴급차량 진입로가 녹색인 phase, 전환용 황색 phase) 인덱스.
+
+    상태 문자열을 직접 만들어 넣지 않고 **프로그램에 이미 있는 phase를 고른다** —
+    임의 조합을 넣으면 충돌 방향이 동시에 녹색이 될 수 있다.
+    보호 녹색('G')을 비보호('g')보다 우선한다.
+    """
+    try:
+        program = traci.trafficlight.getProgram(tls_id)
+        logics = traci.trafficlight.getAllProgramLogics(tls_id)
+    except traci.TraCIException:
+        return None, None
+    logic = next((item for item in logics if item.programID == program), None)
+    if logic is None:
+        logic = logics[0] if logics else None
+    if logic is None:
+        return None, None
+    green: tuple[tuple[int, int], int] | None = None
+    yellow: int | None = None
+    for index, phase in enumerate(logic.phases):
+        text = phase.state
+        if link >= len(text):
+            continue
+        if text[link] in "Gg":
+            # 보호 녹색 우선, 그다음 녹색 링크가 적은(= 충돌 적은) phase.
+            score = (0 if text[link] == "G" else 1, text.count("G") + text.count("g"))
+            if green is None or score < green[0]:
+                green = (score, index)
+        elif yellow is None and "y" in text:
+            yellow = index
+    return (green[1] if green else None), yellow
+
+
+def preempt_traffic_lights(live_ids, flags: dict[str, bool], now: float,
+                           active: dict[str, dict]) -> None:
+    """접근 중인 긴급차량에게 신호 우선권을 준다.
+
+    speedMode 7은 "신호를 무시"할 뿐이라 교차 방향이 그대로 진행해 교차로 안에서
+    막히는 일이 생긴다. 여기서는 긴급차량 진입로를 실제로 녹색으로 만들고
+    통과 후 `setProgram`으로 원래 프로그램에 되돌린다.
+    """
+    if not EMERGENCY_TLS_PREEMPT:
+        return
+
+    # 1) 요청 수집: 신호별로 가장 가까운 긴급차량 하나만 섬긴다.
+    requests: dict[str, tuple[str, int, float]] = {}
+    for vehicle_id in live_ids:
+        if not is_emergency_vehicle(vehicle_id, flags):
+            continue
+        try:
+            upcoming = traci.vehicle.getNextTLS(vehicle_id)
+        except traci.TraCIException:
+            continue
+        if not upcoming:
+            continue
+        tls_id, link, distance = upcoming[0][0], upcoming[0][1], upcoming[0][2]
+        if distance > EMERGENCY_TLS_PREEMPT_DIST_M:
+            continue
+        current = requests.get(tls_id)
+        if current is None or distance < current[2]:
+            requests[tls_id] = (vehicle_id, int(link), float(distance))
+
+    # 2) 신규 선점
+    for tls_id, (vehicle_id, link, distance) in requests.items():
+        if tls_id in active:
+            continue  # 이미 선점 중(같은 차량이든 다른 긴급차량이든 그대로 유지)
+        green, yellow = _tls_phase_candidates(tls_id, link)
+        if green is None:
+            continue
+        try:
+            program = traci.trafficlight.getProgram(tls_id)
+            state_text = traci.trafficlight.getRedYellowGreenState(tls_id)
+            already_green = link < len(state_text) and state_text[link] in "Gg"
+            if already_green or yellow is None or EMERGENCY_TLS_YELLOW_S <= 0:
+                traci.trafficlight.setPhase(tls_id, green)
+                traci.trafficlight.setPhaseDuration(tls_id, EMERGENCY_TLS_HOLD_S)
+                stage = "green"
+            else:
+                # 다른 방향이 녹색이었다 → 황색을 거친 뒤 녹색으로 넘긴다.
+                traci.trafficlight.setPhase(tls_id, yellow)
+                traci.trafficlight.setPhaseDuration(tls_id, EMERGENCY_TLS_YELLOW_S)
+                stage = "yellow"
+        except traci.TraCIException as error:
+            print(f"[EVACS] 신호 선점 실패({tls_id}): {error}", flush=True)
+            continue
+        active[tls_id] = {
+            "vehicle": vehicle_id, "link": link, "program": program,
+            "green": green, "stage": stage,
+            "switch_at": now + EMERGENCY_TLS_YELLOW_S,
+            "expires": now + EMERGENCY_TLS_RELEASE_S,
+        }
+        print(
+            f"[EVACS] 신호 우선권 선점: {tls_id} ← {vehicle_id} "
+            f"({distance:.0f}m, link {link}, {stage})",
+            flush=True,
+        )
+
+    # 3) 유지 / 해제
+    for tls_id, entry in list(active.items()):
+        serving = requests.get(tls_id)
+        if serving is not None:
+            entry["vehicle"] = serving[0]
+            entry["expires"] = now + EMERGENCY_TLS_RELEASE_S
+        try:
+            if entry["stage"] == "yellow" and now >= entry["switch_at"]:
+                traci.trafficlight.setPhase(tls_id, entry["green"])
+                entry["stage"] = "green"
+            if entry["stage"] == "green":
+                # setPhase는 phase 기본 지속시간으로 되돌아가므로 매 스텝 늘려준다.
+                traci.trafficlight.setPhaseDuration(tls_id, EMERGENCY_TLS_HOLD_S)
+            if now >= entry["expires"]:
+                traci.trafficlight.setProgram(tls_id, entry["program"])
+                active.pop(tls_id, None)
+                print(f"[EVACS] 신호 우선권 해제: {tls_id} → 프로그램 {entry['program']}",
+                      flush=True)
+        except traci.TraCIException as error:
+            print(f"[EVACS] 신호 선점 유지 실패({tls_id}): {error}", flush=True)
+            active.pop(tls_id, None)
 
 
 def worker() -> None:
@@ -728,11 +1080,15 @@ def worker() -> None:
             raise ValueError("cars.rou.xml에 route edges가 없습니다. randomTrips.py -r 옵션으로 재생성하세요.")
 
         find_proj_data()
+        # 긴급차량 vType은 XML로 선언해 --additional-files로 넘긴다(lc*/jm* 파라미터는
+        # TraCI로 바꿀 수 없다). 설정값이 바뀌면 파일도 매 기동마다 새로 쓴다.
+        vtype_file = write_emergency_vtype_file()
         # SUMO Adapter(EVACS-SUMO-Adapter)를 두 번째 TraCI 클라이언트로 붙이려면
         # EVACS_NUM_CLIENTS=2 로 실행한다. 이 경우 SUMO는 모든 클라이언트가
         # simulationStep()을 호출해야 한 스텝 진행하며, app.py가 1번(스텝 주도)이다.
         sumo_cmd = [
             "sumo", "-n", str(NET_FILE),
+            "--additional-files", str(vtype_file),
             "--step-length", str(STEP_SECONDS),
             "--seed", os.environ.get("EVACS_SUMO_SEED", "42"),
             "--no-step-log", "true",
@@ -741,6 +1097,10 @@ def worker() -> None:
             # 경고만 남기고 시뮬레이션을 계속한다.
             "--collision.action", "warn",
         ]
+        if LATERAL_ENABLED:
+            # 전역 옵션이다. 모든 차량이 서브레인 동역학으로 움직이게 되므로
+            # LC2013 기준 측정치와 직접 비교하지 말 것.
+            sumo_cmd += ["--lateral-resolution", str(EMERGENCY_LATERAL_RESOLUTION)]
         if NUM_CLIENTS > 1:
             sumo_cmd += ["--num-clients", str(NUM_CLIENTS)]
         traci.start(sumo_cmd, port=TRACI_PORT)
@@ -772,31 +1132,34 @@ def worker() -> None:
         if not registered:
             raise RuntimeError("SUMO에 등록 가능한 차량 경로가 없습니다. roads.net.xml과 cars.rou.xml을 같은 지역에서 생성했는지 확인하세요.")
 
-        # 긴급차량용 vType 등록. SUMO Adapter는 typeID가 "emergency"로 시작하는지로
-        # 일반/긴급을 구분하므로 이름을 바꾸려면 state_collector.py도 같이 고쳐야 한다.
+        # 긴급차량용 vType은 위에서 --additional-files로 이미 로드했다. SUMO Adapter는
+        # typeID가 "emergency"로 시작하는지로 일반/긴급을 구분하므로 이름을 바꾸려면
+        # state_collector.py도 같이 고쳐야 한다.
         # 주의: SUMO 내장 bluelight device는 일부러 켜지 않는다. 그걸 켜면 SUMO가
         # 알아서 주변 차량을 비키게 해버려서 EVACS 양보 로직이 동작했는지 알 수 없다.
-        try:
-            traci.vehicletype.copy("DEFAULT_VEHTYPE", EMERGENCY_TYPE)
-            traci.vehicletype.setVehicleClass(EMERGENCY_TYPE, "emergency")
-            traci.vehicletype.setColor(EMERGENCY_TYPE, (220, 38, 38, 255))
-            traci.vehicletype.setSpeedFactor(EMERGENCY_TYPE, EMERGENCY_SPEED_FACTOR)
-            traci.vehicletype.setAccel(EMERGENCY_TYPE, EMERGENCY_ACCEL)
-            # tau가 step-length보다 작으면 SUMO가 한 스텝 안에서 추돌을 막지 못해
-            # 경고와 함께 실제 충돌이 난다. 더 민감한 반응이 필요하면 tau를 내리는 게
-            # 아니라 --step-length를 함께 내려야 한다.
-            tau = max(EMERGENCY_TAU, STEP_SECONDS)
-            traci.vehicletype.setTau(EMERGENCY_TYPE, tau)
-            print(
-                f"[EVACS] 긴급차량 vType 등록: {EMERGENCY_TYPE} (목표 {EMERGENCY_TARGET}대) "
-                f"speedFactor={EMERGENCY_SPEED_FACTOR} accel={EMERGENCY_ACCEL} tau={tau} "
-                f"speedMode={EMERGENCY_SPEED_MODE}"
-                f"{' (신호·우선권 무시)' if EMERGENCY_SPEED_MODE != 31 else ' (준법 주행 = 대조군)'}"
-                f" 빈차로활용={'on' if EMERGENCY_USE_EMPTY_LANE else 'off'}",
-                flush=True,
+        if EMERGENCY_TYPE not in traci.vehicletype.getIDList():
+            raise RuntimeError(
+                f"긴급차량 vType({EMERGENCY_TYPE})이 로드되지 않았습니다: {vtype_file}"
             )
-        except traci.TraCIException as error:
-            raise RuntimeError(f"긴급차량 vType 등록 실패: {error}") from error
+        tau = max(EMERGENCY_TAU, STEP_SECONDS)
+        print(
+            f"[EVACS] 긴급차량 vType 로드: {vtype_file} (목표 {EMERGENCY_TARGET}대) "
+            f"speedFactor={EMERGENCY_SPEED_FACTOR} accel={EMERGENCY_ACCEL} tau={tau} "
+            f"minGap={EMERGENCY_MIN_GAP} sigma={EMERGENCY_SIGMA} "
+            f"speedMode={EMERGENCY_SPEED_MODE}"
+            f"{' (신호·우선권 무시)' if EMERGENCY_SPEED_MODE != 31 else ' (준법 주행 = 대조군)'}",
+            flush=True,
+        )
+        print(
+            f"[EVACS] 긴급차량 추가 특성: 신호선점="
+            f"{f'on({EMERGENCY_TLS_PREEMPT_DIST_M:.0f}m, 황색 {EMERGENCY_TLS_YELLOW_S:.0f}s)' if EMERGENCY_TLS_PREEMPT else 'off'}"
+            f" 교차로무시={EMERGENCY_JM_IGNORE_FOE_PROB}(≤{EMERGENCY_JM_IGNORE_FOE_SPEED:.0f}m/s)"
+            f" 차선변경 strategic={EMERGENCY_LC_STRATEGIC}/assertive={EMERGENCY_LC_ASSERTIVE}"
+            f" 서브레인="
+            f"{f'on({EMERGENCY_LATERAL_RESOLUTION}m, SL2015 전역)' if LATERAL_ENABLED else 'off'}"
+            f" 빈차로활용={'on' if EMERGENCY_USE_EMPTY_LANE else 'off'}",
+            flush=True,
+        )
 
         roads = get_roads()
         lanes, center = get_focus_lanes()
@@ -836,6 +1199,8 @@ def worker() -> None:
         pending: dict[str, float] = {}
         stopped_since: dict[str, float] = {}
         emergency_flags: dict[str, bool] = {}
+        # 신호 선점 상태: tls_id -> {vehicle, program, green, stage, ...}
+        preempted_tls: dict[str, dict] = {}
         vehicle_seq = 0
         emergency_seq = 0
         call_seq = 0
@@ -929,6 +1294,8 @@ def worker() -> None:
                 live_ids = traci.vehicle.getIDList()
 
             vehicles = []
+            # 접근 중인 긴급차량에게 신호 우선권을 준다(통과하면 원래 프로그램 복귀).
+            preempt_traffic_lights(live_ids, emergency_flags, now, preempted_tls)
             # 멈춘 긴급차량은 비어 있는 옆 차로로 비켜 나간다(회전 차로 고집 해제).
             if EMERGENCY_USE_EMPTY_LANE:
                 for vehicle_id in live_ids:
@@ -958,6 +1325,11 @@ def worker() -> None:
                     status="running", time=now, vehicles=vehicles,
                     on_road=len(vehicles), pending=len(pending),
                     spawned_total=spawned, arrived_total=arrived,
+                    # 지금 긴급차량에게 녹색을 주고 있는 신호(대시보드 표시용).
+                    preempted_tls=[
+                        {"tls": tls_id, "vehicle": entry["vehicle"], "stage": entry["stage"]}
+                        for tls_id, entry in preempted_tls.items()
+                    ],
                 )
             gps_broadcaster.publish({
                 "status": "running",

@@ -68,6 +68,7 @@
       <div class="metric"><label>시뮬레이션 시간</label><strong id="simtime">0초</strong></div>
       <div class="metric"><label>주행 차량</label><strong id="onroad">0대</strong></div>
       <div class="metric"><label>출발 대기</label><strong id="pending">0대</strong></div>
+      <div class="metric" title="긴급차량에게 녹색을 주고 있는 신호 교차로"><label>신호 우선권</label><strong id="preempt">0곳</strong></div>
     </div>
   </header>
   <div class="workspace">
@@ -365,6 +366,21 @@
       } catch (err) { $('focushint').textContent = `차로 로딩 실패: ${err.message}`; }
     }
 
+    // 긴급차량 점 깜빡임용. /api/state 갱신마다 뒤집는다.
+    let blink = false;
+
+    // 지금 긴급차량에게 녹색을 주고 있는 신호(app.py의 preempt_traffic_lights).
+    // 신호 좌표는 /api/state에 없으므로 지도에 그리지 않고 지표+툴팁으로만 보여준다.
+    function paintPreemptedTls(entries) {
+      const box = $('preempt');
+      if (!box) return;
+      box.textContent = `${entries.length}곳`;
+      box.style.color = entries.length ? '#dc2626' : '';
+      box.parentElement.title = entries.length
+        ? entries.map(e => `${e.tls} ← ${e.vehicle} (${e.stage})`).join('\n')
+        : '긴급차량에게 녹색을 주고 있는 신호 교차로';
+    }
+
     function paintVehicles(vehicles) {
       if (activeTab === 'city') {
         const alive = new Set();
@@ -381,6 +397,12 @@
             mark.bindTooltip(v.id);
             nodes.set(v.id, mark);
           } else mark.setLatLng([v.lat, v.lon]);
+          // 사이렌 느낌: 긴급차량만 갱신마다 크기·색을 번갈아 바꾼다.
+          // CSS 애니메이션은 canvas 렌더러(preferCanvas)에서 듣지 않으므로 갱신 때 직접 바꾼다.
+          if (emergency) {
+            mark.setRadius(blink ? 10 : 7);
+            mark.setStyle({fillColor: blink ? '#dc2626' : '#1d4ed8'});
+          }
         }
         for (const [id, mark] of nodes) {
           if (!alive.has(id)) {map.removeLayer(mark); nodes.delete(id);}
@@ -457,7 +479,9 @@
         $('spawned').textContent = `${data.spawned_total}대`;
         $('arrived').textContent = `${data.arrived_total}대`;
         $('routes').textContent = `${data.routes}개`;
+        blink = !blink;
         paintVehicles(data.vehicles);
+        paintPreemptedTls(data.preempted_tls || []);
         toggle.disabled = !['paused','running'].includes(status);
         toggle.textContent = status === 'paused' ? '계속 실행' : '일시정지';
         syncSpawnButton();
