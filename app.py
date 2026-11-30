@@ -20,6 +20,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 from gps_push import GpsBroadcaster
+from ops_snapshot import OpsSnapshotReader
 
 # Only the background worker talks to TraCI. Flask request handlers read a
 # cached snapshot and update settings; they never call traci directly.
@@ -124,6 +125,11 @@ def load_depots() -> list[dict]:
         return [dict(depot) for depot in DEFAULT_DEPOTS]
 
 app = Flask(__name__)
+app.config["OPS_SNAPSHOT_READER"] = OpsSnapshotReader(
+    os.environ.get("EVACS_REDIS_URL", "redis://127.0.0.1:6401/0"),
+    os.environ.get("EVACS_LOCATION_READY_URL", "http://127.0.0.1:18081/readyz"),
+    os.environ.get("EVACS_EMERGENCY_READY_URL", "http://127.0.0.1:18082/readyz"),
+)
 gps_broadcaster = GpsBroadcaster()
 mutex = threading.Lock()
 play = threading.Event()
@@ -150,6 +156,8 @@ focus_ready = False
 depots: list[dict] = []     # resolve 결과: id/name/lat/lon/edge/available/reason
 depots_ready = False
 spawn_queue: list[dict] = []
+congestion_queue: list[dict] = []
+congestion_vehicles: set[str] = set()
 SPAWN_WAIT_SECONDS = 4.0
 
 
@@ -463,7 +471,7 @@ def process_spawn_queue(pending: dict[str, float], now: float, call_seq: int) ->
 
             vehicle_id = req["vehicleId"] or f"{EMERGENCY_CALL_PREFIX}{call_seq:03d}"
             call_seq += 1
-            route_id = f"evacs_emg_call_{vehicle_id}"
+            route_id = f"evacs_emg_call_{vehicle_id}_{call_seq}"
             traci.route.add(route_id, list(route.edges))
             traci.vehicle.add(
                 vehID=vehicle_id,
@@ -496,6 +504,96 @@ def process_spawn_queue(pending: dict[str, float], now: float, call_seq: int) ->
     return call_seq, added
 
 
+def process_congestion_queue(jam_seq: int) -> int:
+    """정체 구간 주입/해제 요청을 처리한다 (worker 스레드 전용)."""
+    with mutex:
+        requests_ = congestion_queue[:]
+        congestion_queue.clear()
+
+    for req in requests_:
+        result: dict = {}
+        try:
+            action = req.get("action")
+            if action == "clear":
+                live = set(traci.vehicle.getIDList())
+                removed = 0
+                for vid in list(congestion_vehicles):
+                    if vid in live:
+                        try:
+                            traci.vehicle.remove(vid)
+                            removed += 1
+                        except traci.TraCIException:
+                            pass
+                congestion_vehicles.clear()
+                result = {"ok": True, "removed": removed}
+                print(f"[EVACS] 정체 차량 해제: {removed}대 제거", flush=True)
+            elif action == "inject":
+                edges = req.get("edges") or []
+                per_lane = int(req.get("vehiclesPerLane", 5))
+                max_speed = float(req.get("maxSpeedMps", 1.0))
+                spacing_m = float(req.get("spacingM", 8.5))
+                stop_duration = float(req.get("stopDurationS", 60.0))
+                placed = []
+                for edge in edges:
+                    try:
+                        lane_count = int(traci.edge.getLaneNumber(edge))
+                        edge_len = float(traci.lane.getLength(f"{edge}_0"))
+                    except traci.TraCIException:
+                        continue
+                    route_id = f"evacs_jam_route_{jam_seq}"
+                    jam_seq += 1
+                    try:
+                        traci.route.add(route_id, [edge])
+                    except traci.TraCIException:
+                        pass
+                    for lane_idx in range(lane_count):
+                        for k in range(per_lane):
+                            pos = edge_len - 5.0 - k * spacing_m
+                            if pos < 4.0:
+                                break
+                            vid = f"EVACS_JAM_{jam_seq:04d}"
+                            jam_seq += 1
+                            try:
+                                traci.vehicle.add(
+                                    vehID=vid,
+                                    routeID=route_id,
+                                    depart="now",
+                                    departLane=str(lane_idx),
+                                    departPos=f"{pos:.1f}",
+                                    departSpeed="0",
+                                )
+                                traci.vehicle.setMaxSpeed(vid, max_speed)
+                                traci.vehicle.setLaneChangeMode(vid, 0)
+                                traci.vehicle.setColor(vid, (239, 68, 68, 255))
+                                if k == 0 and stop_duration > 0:
+                                    stop_pos = min(edge_len - 1.5, pos + 2.0)
+                                    traci.vehicle.setStop(
+                                        vid, edge, pos=stop_pos, laneIndex=lane_idx, duration=stop_duration
+                                    )
+                                congestion_vehicles.add(vid)
+                                placed.append({"id": vid, "edge": edge, "lane": lane_idx, "pos": round(pos, 1)})
+                            except traci.TraCIException:
+                                continue
+                result = {
+                    "ok": True,
+                    "placed": len(placed),
+                    "activeJamVehicles": len(congestion_vehicles),
+                    "edges": edges,
+                }
+                print(
+                    f"[EVACS] 정체 구간 주입: {len(placed)}대 배치 "
+                    f"(edges={edges}, maxSpeed={max_speed}m/s)",
+                    flush=True,
+                )
+        except Exception as error:
+            result = {"ok": False, "error": str(error)}
+            print(f"[EVACS] 정체 처리 실패: {error}", flush=True)
+
+        req["result"] = result
+        req["done"].set()
+    return jam_seq
+
+
 def worker() -> None:
     global road_geojson, road_ready, focus_geojson, focus_center, focus_ready, depots, depots_ready
     connected = False
@@ -516,6 +614,7 @@ def worker() -> None:
         sumo_cmd = [
             "sumo", "-n", str(NET_FILE),
             "--step-length", str(STEP_SECONDS),
+            "--seed", os.environ.get("EVACS_SUMO_SEED", "42"),
             "--no-step-log", "true",
         ]
         if NUM_CLIENTS > 1:
@@ -601,6 +700,7 @@ def worker() -> None:
         vehicle_seq = 0
         emergency_seq = 0
         call_seq = 0
+        jam_seq = 0
         spawned = 0
         arrived = 0
         next_spawn = 0.0
@@ -683,6 +783,9 @@ def worker() -> None:
             if spawn_queue:
                 call_seq, manual_added = process_spawn_queue(pending, now, call_seq)
                 spawned += manual_added
+            if congestion_queue:
+                jam_seq = process_congestion_queue(jam_seq)
+                live_ids = traci.vehicle.getIDList()
 
             vehicles = []
             for vehicle_id in live_ids:
@@ -804,6 +907,12 @@ def gps_adapter():
         })
 
 
+@app.get("/api/ops/snapshot")
+def operations_snapshot():
+    """Local observer endpoint; the reader never mutates worker state."""
+    return jsonify(app.config["OPS_SNAPSHOT_READER"].snapshot())
+
+
 @app.post("/api/control")
 def control():
     body = request.get_json(silent=True) or {}
@@ -906,6 +1015,61 @@ def spawn_emergency():
     origin_label = depot["name"] if depot else f"지정 좌표 {origin_lat:.5f},{origin_lng:.5f}"
     return jsonify({**result, "queued": False, "origin": origin_label,
                     "depot": depot["name"] if depot else None})
+
+
+@app.post("/api/congestion")
+def inject_congestion():
+    """지정 엣지 목록에 저속 정체 차량을 배치한다 (성능 비교 실험용)."""
+    body = request.get_json(silent=True) or {}
+    edges = body.get("edges")
+    if not isinstance(edges, list) or not edges or not all(isinstance(e, str) and e.strip() for e in edges):
+        return jsonify(error="edges(문자열 배열)가 필요합니다."), 400
+    try:
+        per_lane = max(1, min(15, int(body.get("vehiclesPerLane", 5))))
+        max_speed = max(0.1, min(10.0, float(body.get("maxSpeedMps", 1.0))))
+        spacing_m = max(6.5, min(30.0, float(body.get("spacingM", 8.5))))
+        stop_duration = max(0.0, min(300.0, float(body.get("stopDurationS", 60.0))))
+    except (TypeError, ValueError):
+        return jsonify(error="vehiclesPerLane/maxSpeedMps/spacingM/stopDurationS 값이 올바르지 않습니다."), 400
+
+    with mutex:
+        if state["status"] != "running":
+            return jsonify(error="시뮬레이션이 실행 중이 아닙니다."), 409
+        if not play.is_set():
+            return jsonify(error="일시정지 상태에서는 정체를 주입할 수 없습니다."), 409
+
+    req = {
+        "action": "inject",
+        "edges": [e.strip() for e in edges],
+        "vehiclesPerLane": per_lane,
+        "maxSpeedMps": max_speed,
+        "spacingM": spacing_m,
+        "stopDurationS": stop_duration,
+        "done": threading.Event(),
+        "result": None,
+    }
+    with mutex:
+        congestion_queue.append(req)
+    if not req["done"].wait(timeout=SPAWN_WAIT_SECONDS):
+        return jsonify(error="정체 주입 처리 시간이 초과되었습니다."), 504
+    result = req["result"] or {}
+    if not result.get("ok"):
+        return jsonify(error=result.get("error") or "정체 주입에 실패했습니다."), 400
+    return jsonify(result)
+
+
+@app.delete("/api/congestion")
+def clear_congestion():
+    """주입된 정체 차량을 모두 제거한다."""
+    with mutex:
+        if state["status"] != "running":
+            return jsonify(error="시뮬레이션이 실행 중이 아닙니다."), 409
+    req = {"action": "clear", "done": threading.Event(), "result": None}
+    with mutex:
+        congestion_queue.append(req)
+    if not req["done"].wait(timeout=SPAWN_WAIT_SECONDS):
+        return jsonify(error="정체 해제 처리 시간이 초과되었습니다."), 504
+    return jsonify(req["result"] or {"ok": True, "removed": 0})
 
 
 @app.post("/api/settings")

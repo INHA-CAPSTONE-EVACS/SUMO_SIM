@@ -41,6 +41,20 @@
     .mapview { height:calc(100vh - 170px); min-height:480px; background:#dfe6ee; border:1px solid var(--line); border-radius:12px; overflow:hidden; }
     .mapbox { min-width:0; }
     .maphint { position:absolute; bottom:25px; left:15px; z-index:500; background:rgba(255,255,255,.95); border-radius:7px; padding:9px 12px; max-width:290px; color:#42526a; font-size:12px; box-shadow:0 1px 8px #0002; }
+    .ops-heading { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
+    .ops-heading small { color:var(--muted); font-size:11px; font-weight:400; white-space:nowrap; }
+    .ops-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:10px 0; }
+    .ops-card { border:1px solid var(--line); border-radius:8px; padding:9px; min-width:0; }
+    .ops-card strong, .ops-card span { display:block; overflow-wrap:anywhere; }
+    .ops-card strong { font-size:12px; }
+    .ops-card span { margin-top:3px; color:var(--muted); font-size:11px; }
+    .ops-card[data-state="ok"] { border-left:4px solid #15803d; }
+    .ops-card[data-state="warn"] { border-left:4px solid #b45309; }
+    .ops-card[data-state="error"] { border-left:4px solid #b91c1c; }
+    .ops-list { display:flex; flex-direction:column; gap:6px; margin:8px 0 0; padding:0; list-style:none; }
+    .ops-list li { background:#f7f9fc; border-radius:7px; padding:7px 8px; color:#42526a; font-size:11px; overflow-wrap:anywhere; }
+    .ops-label { display:block; color:#64748b; font-size:11px; margin-top:12px; }
+    .ops-empty { color:var(--muted); }
     @media(max-width:820px) { .workspace { grid-template-columns:1fr; } aside { order:1; } .mapbox { order:0; } .mapview { height:460px; min-height:360px; } }
     @media(max-width:480px) { header{ padding:13px; } .workspace{ padding:8px; gap:8px; } .metrics { gap:6px; } .metric{ padding:6px 9px; min-width:84px; } .metric strong{ font-size:15px; } }
   </style>
@@ -107,6 +121,18 @@
         <div><span style="display:inline-block;background:#8c9bb0;width:21px;height:3px;vertical-align:middle;margin-right:6px"></span>SUMO 도로망 (1차로)</div>
         <div><span style="display:inline-block;background:#1f3345;width:21px;height:7px;vertical-align:middle;margin-right:6px"></span>간선도로 (편도 3~4차로)</div>
       </div>
+      <hr>
+      <section aria-labelledby="ops-title">
+        <div class="ops-heading"><h2 id="ops-title">워커 현황</h2><small id="ops-updated">관측 대기 중</small></div>
+        <p class="help" id="ops-message">Location·Emergency Worker와 Redis를 읽기 전용으로 조회합니다.</p>
+        <div class="ops-grid" id="ops-workers" aria-live="polite"></div>
+        <span class="ops-label">입력 스트림</span>
+        <div class="ops-grid" id="ops-streams"></div>
+        <span class="ops-label">활성 긴급 출동</span>
+        <ul class="ops-list" id="ops-dispatches"></ul>
+        <span class="ops-label">최근 Yield 알림</span>
+        <ul class="ops-list" id="ops-alerts"></ul>
+      </section>
     </aside>
     <div class="mapbox">
       <div class="tabs" role="tablist">
@@ -148,6 +174,7 @@
     let status = 'starting';
     let lastSettings = null;
     let stateBusy = false;
+    let opsBusy = false;
     const toggle = $('toggle');
     const apply = $('apply');
 
@@ -156,6 +183,79 @@
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || '요청 실패');
       return data;
+    }
+
+    function appendOpsItem(container, title, detail, state = 'ok') {
+      const item = document.createElement('div');
+      item.className = 'ops-card';
+      item.dataset.state = state;
+      const heading = document.createElement('strong');
+      heading.textContent = title;
+      const body = document.createElement('span');
+      body.textContent = detail;
+      item.append(heading, body);
+      container.append(item);
+    }
+
+    function appendOpsList(container, text, empty = false) {
+      const item = document.createElement('li');
+      if (empty) item.className = 'ops-empty';
+      item.textContent = text;
+      container.append(item);
+    }
+
+    function resetOps(container) { container.replaceChildren(); }
+
+    function renderOperations(data) {
+      const workers = data.workers || {};
+      const workerBox = $('ops-workers');
+      const streamBox = $('ops-streams');
+      const dispatchBox = $('ops-dispatches');
+      const alertBox = $('ops-alerts');
+      resetOps(workerBox); resetOps(streamBox); resetOps(dispatchBox); resetOps(alertBox);
+      for (const [name, worker] of Object.entries(workers)) {
+        const label = name === 'location' ? 'Location Worker' : 'Emergency Worker';
+        if (!worker.ok) appendOpsItem(workerBox, label, worker.error || '연결 불가', 'error');
+        else if (worker.ready) {
+          const degraded = (worker.degraded || []).join(', ');
+          appendOpsItem(workerBox, label, degraded || '준비 완료', degraded ? 'warn' : 'ok');
+        } else appendOpsItem(workerBox, label, (worker.reasons || []).join(', ') || '준비 안 됨', 'warn');
+      }
+      const streams = data.streams || {};
+      function appendInputStream(label, stream) {
+        if (!stream.available) {
+          appendOpsItem(streamBox, label, stream.error || '관측 불가', 'error');
+          return;
+        }
+        appendOpsItem(streamBox, label, `pending ${stream.pending ?? 0} · lag ${stream.lag ?? 0}`,
+          stream.pending ? 'warn' : 'ok');
+      }
+      appendInputStream('Location 입력', streams.locationInput || {});
+      appendInputStream('Emergency 입력', streams.emergencyInput || {});
+      appendOpsItem(streamBox, '이벤트', `alert ${streams.canonicalAlertCount ?? 0} · DLQ ${streams.deadLetterCount ?? 0}`, streams.deadLetterCount ? 'warn' : 'ok');
+      const dispatches = data.dispatches || [];
+      if (!dispatches.length) appendOpsList(dispatchBox, '진행 중인 출동 없음', true);
+      for (const dispatch of dispatches) {
+        const targets = (dispatch.yieldTargetVehicleIds || []).join(', ') || 'yield 대상 없음';
+        const route = dispatch.route ? ` · ${dispatch.route.estimatedTravelSeconds}s` : '';
+        appendOpsList(dispatchBox, `${dispatch.dispatchId} · ${dispatch.status} · ${dispatch.emergencyVehicleId || '긴급차량 미상'} · 대상 ${targets}${route}`);
+      }
+      const alerts = data.alerts || [];
+      if (!alerts.length) appendOpsList(alertBox, '최근 Yield 알림 없음', true);
+      for (const alert of alerts) appendOpsList(alertBox, `${alert.eventType} · ${alert.targetVehicleId} · ${alert.dispatchId}`);
+      const redis = data.sources && data.sources.redis;
+      $('ops-message').textContent = redis && !redis.ok
+        ? `Redis 관측 불가: ${redis.error || '알 수 없는 오류'}`
+        : data.malformedAlertCount ? `형식이 잘못된 alert ${data.malformedAlertCount}건을 제외했습니다.` : '관측 데이터 정상 수신 중';
+      $('ops-updated').textContent = data.observedAt ? `${data.observedAt.replace('T', ' ').replace('Z', '')} 갱신` : '갱신 시각 없음';
+    }
+
+    async function refreshOperations() {
+      if (opsBusy) return;
+      opsBusy = true;
+      try { renderOperations(await getJSON('/api/ops/snapshot')); }
+      catch (err) { $('ops-message').textContent = `운영 현황 조회 실패: ${err.message}`; }
+      finally { opsBusy = false; }
     }
 
     // 현재 줌에서 1픽셀이 몇 미터인지. 차로 폭·차체 크기를 실제 치수로 그리기 위해 쓴다.
@@ -510,11 +610,12 @@
     $('tab-city').addEventListener('click', () => showTab('city'));
     $('tab-focus').addEventListener('click', () => showTab('focus'));
 
-    loadRoads(); refresh(); loadDepots();
+    loadRoads(); refresh(); loadDepots(); refreshOperations();
     setInterval(loadRoads, 1500);
     setInterval(loadDepots, 1500);
     setInterval(() => { if (activeTab === 'focus') loadLanes(); }, 1500);
     setInterval(refresh, 500);
+    setInterval(refreshOperations, 1000);
   </script>
 </body>
 </html>

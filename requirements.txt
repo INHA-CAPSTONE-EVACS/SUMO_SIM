@@ -1,2 +1,4 @@
 Flask>=3.0,<4
-traci>=1.27,<1.28
+redis>=5.0,<6
+# SUMO Adapter와 동일한 공식 SUMO 1.28 계열 TraCI 프로토콜을 사용한다.
+traci>=1.28,<1.29
