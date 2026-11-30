@@ -86,6 +86,44 @@ EMERGENCY_PREFIX = "EVACS_EMG_"
 # 같은 긴급차량이지만, EMERGENCY_TARGET 상시 유지 대수에는 포함하지 않는다
 # (수동 투입이 자동 보충을 막아버리면 "넣었는데 전체 대수가 그대로"가 된다).
 EMERGENCY_CALL_PREFIX = EMERGENCY_PREFIX + "CALL_"
+# 긴급차량 주행 특성. "빨리 간다"가 아니라 "일반 차량과 다르게 간다"가 목적이다.
+# 일부러 주지 않는 것: 차선변경 능력 강화(lcSpeedGain/lcAssertive)와 중앙선 침범
+# (lcOpposite). 그걸 주면 양보 알림 없이도 혼자 다 뚫고 가서 EVACS 양보 로직이
+# 효과가 있었는지 측정할 수 없게 된다. 공간을 만드는 일은 양보 알림의 몫이고,
+# 긴급차량은 "생긴 공간을 즉시 쓰는" 역할만 한다.
+EMERGENCY_SPEED_FACTOR = scenario_setting(
+    "EVACS_EMG_SPEED_FACTOR", "emergencySpeedFactor", 1.3, float)
+EMERGENCY_ACCEL = scenario_setting("EVACS_EMG_ACCEL", "emergencyAccel", 4.0, float)
+# 앞차와의 최소 시간간격(초). step-length보다 작으면 SUMO가 추돌을 막을 수 없으므로
+# 아래 vType 등록에서 step-length까지 끌어올린다.
+EMERGENCY_TAU = scenario_setting("EVACS_EMG_TAU", "emergencyTau", 1.0, float)
+# TraCI speedMode 비트마스크(기본 31 = 전부 준수).
+#   7 = "교차로 우선권 준수"와 "적신호 앞 정지" 비트를 끈 상태
+#       → 신호를 무시하고 교차로에 진입한다. 앞차 안전거리 비트는 남겨두므로
+#         비켜준 차를 추돌하지는 않는다.
+#   31로 두면 일반 차량과 같은 준법 주행 = 대조군 실행.
+EMERGENCY_SPEED_MODE = scenario_setting(
+    "EVACS_EMG_SPEED_MODE", "emergencySpeedMode", 7, int)
+
+
+def as_bool(raw) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+# 멈춘 긴급차량을 "완전히 빈 옆 차로"로 내보낸다. LC2013은 지금 차로가 경로(회전 차로)에
+# 맞으면 옆이 비어 있어도 STAY,STRATEGIC으로 버틴다 — 일반 운전자에겐 맞지만 긴급차량에겐
+# 틀린 판단이다. 남을 밀어내는 게 아니라 "이미 빈 공간"만 쓰므로, 공간을 만드는 일은
+# 그대로 EVACS 양보 알림의 몫으로 남는다.
+EMERGENCY_USE_EMPTY_LANE = scenario_setting(
+    "EVACS_EMG_USE_EMPTY_LANE", "emergencyUseEmptyLane", True, as_bool)
+# 이 시간(초) 이상 멈춰 있어야 비켜 나간다(= 운전자가 판단하는 시간).
+EMERGENCY_EMPTY_LANE_HOLD_S = scenario_setting(
+    "EVACS_EMG_EMPTY_LANE_HOLD_S", "emergencyEmptyLaneHoldS", 2.0, float)
+# 차선변경 유지 시간(초). 지나면 SUMO가 다시 경로에 맞는 차로로 돌아간다.
+EMERGENCY_EMPTY_LANE_DURATION_S = scenario_setting(
+    "EVACS_EMG_EMPTY_LANE_DURATION_S", "emergencyEmptyLaneDurationS", 10.0, float)
 # 차고지(소방서) 좌표를 가장 가까운 도로에 붙일 때 허용하는 최대 거리(m).
 # 이보다 멀면 그 차고지는 "이 시나리오 밖"으로 보고 쓰지 않는다. 안 막으면
 # 교차로만 잘라낸 시나리오에서 엉뚱한 도로에 차가 생긴다.
@@ -594,6 +632,88 @@ def process_congestion_queue(jam_seq: int) -> int:
     return jam_seq
 
 
+def is_emergency_vehicle(vehicle_id: str, cache: dict[str, bool] | None = None) -> bool:
+    """긴급차량 판별은 차량 ID가 아니라 vType으로 한다.
+
+    대시보드 수동 투입은 `vehicleId`를 요청자가 정할 수 있어(`emg_001` 등)
+    `EVACS_EMG_` 접두사로 거르면 긴급차량 주행 특성(speedMode·빈 차로 활용)이
+    통째로 빠진다 — vType은 emergency라서 UI와 어댑터에는 긴급차량으로 보이는데
+    실제 주행은 준법 주행(신호 대기)이 되는, 눈에 안 띄는 버그였다.
+
+    매 스텝 전 차량에 묻게 되므로 결과를 캐시한다(vType은 바뀌지 않는다).
+    """
+    if cache is not None and vehicle_id in cache:
+        return cache[vehicle_id]
+    try:
+        flag = traci.vehicle.getTypeID(vehicle_id).startswith(EMERGENCY_TYPE)
+    except traci.TraCIException:
+        return False
+    if cache is not None:
+        cache[vehicle_id] = flag
+    return flag
+
+
+def apply_emergency_driving(vehicle_id: str) -> None:
+    """출발한 긴급차량에 차량 단위 주행 특성을 입힌다.
+
+    speedMode는 vType이 아니라 차량 단위 설정이라 `vehicle.add()` 시점에 줄 수 없고,
+    실제로 출발(departed)한 뒤에 걸어야 한다. 아직 투입 대기 중인 차량에 부르면
+    TraCI가 "unknown vehicle"로 거절한다.
+    """
+    try:
+        traci.vehicle.setSpeedMode(vehicle_id, EMERGENCY_SPEED_MODE)
+    except traci.TraCIException as error:
+        print(f"[EVACS] 긴급차량 주행 특성 적용 실패({vehicle_id}): {error}", flush=True)
+
+
+def nudge_emergency_to_empty_lane(vehicle_id: str, stopped_since: dict[str, float],
+                                  now: float) -> bool:
+    """멈춘 긴급차량을 완전히 빈 옆 차로로 내보낸다.
+
+    실측(getLaneChangeState): 옆 차로가 0대이고 `couldChangeLane`이 True인데도
+    LC2013이 `STAY,STRATEGIC`으로 버티는 경우가 정지 상황의 대부분이었다.
+    "지금 차로가 내 경로(회전 차로)에 맞다"는 이유인데, 긴급차량에는 맞지 않는 판단이다.
+    `lcStrategicParam`을 낮추는 쪽은 TraCI로 불가능하다 — LC2013은 런타임 변경을
+    거부하고(`not supported for laneChangeModel of type 'LC2013'`),
+    `vehicletype.setParameter`로 넣으면 값은 저장되지만 조용히 무시된다.
+    바꾸려면 vType을 XML(--additional-files)로 선언하거나 SL2015로 갈아타야 한다.
+
+    차로가 비어 있을 때만 쓰므로 "공간을 만드는" 일은 그대로 EVACS 양보 알림의 몫이다.
+    """
+    try:
+        if traci.vehicle.getSpeed(vehicle_id) > 0.5:
+            stopped_since.pop(vehicle_id, None)
+            return False
+        since = stopped_since.setdefault(vehicle_id, now)
+        if now - since < EMERGENCY_EMPTY_LANE_HOLD_S:
+            return False
+        edge = traci.vehicle.getRoadID(vehicle_id)
+        if edge.startswith(":"):  # 교차로 내부에서는 차로를 바꿀 수 없다
+            return False
+        lane_count = traci.edge.getLaneNumber(edge)
+        index = traci.vehicle.getLaneIndex(vehicle_id)
+        # 왼쪽(추월 차로) 먼저, 없으면 오른쪽(노견 쪽).
+        for direction in (1, -1):
+            target = index + direction
+            if not 0 <= target < lane_count:
+                continue
+            if traci.lane.getLastStepVehicleNumber(f"{edge}_{target}") > 0:
+                continue
+            if not traci.vehicle.couldChangeLane(vehicle_id, direction):
+                continue
+            traci.vehicle.changeLane(vehicle_id, target, EMERGENCY_EMPTY_LANE_DURATION_S)
+            stopped_since.pop(vehicle_id, None)
+            print(
+                f"[EVACS] 긴급차량 빈 차로 활용: {vehicle_id} {edge} "
+                f"{index}→{target}차로",
+                flush=True,
+            )
+            return True
+    except traci.TraCIException:
+        stopped_since.pop(vehicle_id, None)
+    return False
+
+
 def worker() -> None:
     global road_geojson, road_ready, focus_geojson, focus_center, focus_ready, depots, depots_ready
     connected = False
@@ -616,6 +736,10 @@ def worker() -> None:
             "--step-length", str(STEP_SECONDS),
             "--seed", os.environ.get("EVACS_SUMO_SEED", "42"),
             "--no-step-log", "true",
+            # 긴급차량이 신호를 무시하면 교차로에서 실제 충돌이 날 수 있다.
+            # 기본 동작(teleport)은 차를 순간이동시켜 실험을 조용히 망치므로
+            # 경고만 남기고 시뮬레이션을 계속한다.
+            "--collision.action", "warn",
         ]
         if NUM_CLIENTS > 1:
             sumo_cmd += ["--num-clients", str(NUM_CLIENTS)]
@@ -656,8 +780,21 @@ def worker() -> None:
             traci.vehicletype.copy("DEFAULT_VEHTYPE", EMERGENCY_TYPE)
             traci.vehicletype.setVehicleClass(EMERGENCY_TYPE, "emergency")
             traci.vehicletype.setColor(EMERGENCY_TYPE, (220, 38, 38, 255))
-            traci.vehicletype.setSpeedFactor(EMERGENCY_TYPE, 1.3)
-            print(f"[EVACS] 긴급차량 vType 등록: {EMERGENCY_TYPE} (목표 {EMERGENCY_TARGET}대)", flush=True)
+            traci.vehicletype.setSpeedFactor(EMERGENCY_TYPE, EMERGENCY_SPEED_FACTOR)
+            traci.vehicletype.setAccel(EMERGENCY_TYPE, EMERGENCY_ACCEL)
+            # tau가 step-length보다 작으면 SUMO가 한 스텝 안에서 추돌을 막지 못해
+            # 경고와 함께 실제 충돌이 난다. 더 민감한 반응이 필요하면 tau를 내리는 게
+            # 아니라 --step-length를 함께 내려야 한다.
+            tau = max(EMERGENCY_TAU, STEP_SECONDS)
+            traci.vehicletype.setTau(EMERGENCY_TYPE, tau)
+            print(
+                f"[EVACS] 긴급차량 vType 등록: {EMERGENCY_TYPE} (목표 {EMERGENCY_TARGET}대) "
+                f"speedFactor={EMERGENCY_SPEED_FACTOR} accel={EMERGENCY_ACCEL} tau={tau} "
+                f"speedMode={EMERGENCY_SPEED_MODE}"
+                f"{' (신호·우선권 무시)' if EMERGENCY_SPEED_MODE != 31 else ' (준법 주행 = 대조군)'}"
+                f" 빈차로활용={'on' if EMERGENCY_USE_EMPTY_LANE else 'off'}",
+                flush=True,
+            )
         except traci.TraCIException as error:
             raise RuntimeError(f"긴급차량 vType 등록 실패: {error}") from error
 
@@ -697,6 +834,8 @@ def worker() -> None:
                 )
 
         pending: dict[str, float] = {}
+        stopped_since: dict[str, float] = {}
+        emergency_flags: dict[str, bool] = {}
         vehicle_seq = 0
         emergency_seq = 0
         call_seq = 0
@@ -716,6 +855,8 @@ def worker() -> None:
             departed = traci.simulation.getDepartedIDList()
             for vehicle_id in departed:
                 pending.pop(vehicle_id, None)
+                if is_emergency_vehicle(vehicle_id, emergency_flags):
+                    apply_emergency_driving(vehicle_id)
             arrived += traci.simulation.getArrivedNumber()
             live_ids = traci.vehicle.getIDList()
 
@@ -788,6 +929,15 @@ def worker() -> None:
                 live_ids = traci.vehicle.getIDList()
 
             vehicles = []
+            # 멈춘 긴급차량은 비어 있는 옆 차로로 비켜 나간다(회전 차로 고집 해제).
+            if EMERGENCY_USE_EMPTY_LANE:
+                for vehicle_id in live_ids:
+                    if is_emergency_vehicle(vehicle_id, emergency_flags):
+                        nudge_emergency_to_empty_lane(vehicle_id, stopped_since, now)
+                for vehicle_id in [v for v in stopped_since if v not in live_ids]:
+                    stopped_since.pop(vehicle_id, None)
+            for vehicle_id in [v for v in emergency_flags if v not in live_ids]:
+                emergency_flags.pop(vehicle_id, None)
             for vehicle_id in live_ids:
                 x, y = traci.vehicle.getPosition(vehicle_id)
                 lon, lat = traci.simulation.convertGeo(x, y)
